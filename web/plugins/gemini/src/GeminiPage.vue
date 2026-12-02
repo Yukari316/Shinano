@@ -390,7 +390,7 @@ onBeforeUnmount(() => {
             </option>
           </select>
           <p v-else class="rounded-box bg-base-200 px-3 py-2 text-sm opacity-70">
-            当前模型不支持思考深度配置，请求时将不传递 thinkingConfig。
+            当前模型不支持思考深度配置，请求时将不传递思考参数。
           </p>
           <p class="text-xs opacity-70">
             可选档位根据模型能力自动更新；切换模型时会自动校正不兼容的档位，手动输入的模型保存时由后端校正。

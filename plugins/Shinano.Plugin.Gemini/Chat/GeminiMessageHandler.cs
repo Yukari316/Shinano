@@ -14,7 +14,7 @@ namespace Shinano.Plugin.Gemini.Chat;
 
 /// <summary>
 /// Gemini 普通事件消息处理器：按响应白名单过滤群聊与好友私聊（忽略临时会话），匹配可配置前缀，
-/// 处理新对话清空命令、多模态输入读取、按发言者全局冷却、内存多轮上下文管理与终末地长文卡片回复。
+/// 处理新对话清空命令、多模态输入读取、按发言者全局冷却、服务端多轮交互与终末地长文卡片回复。
 /// 回复聊天的只有固定文案，失败原因只写日志。
 /// </summary>
 public sealed class GeminiMessageHandler
@@ -179,10 +179,6 @@ public sealed class GeminiMessageHandler
         // 空 effort 表示保存模型时已确认它不支持思考，不能再按模型名推断出档位。
         string effort = settings.Effort.Length == 0 ? string.Empty : GeminiModelCapabilities.NormalizeEffort(model, settings.Effort);
 
-        GeminiConversationMessage userMessage = BuildUserMessage(input);
-        long inputMediaBytes = input.Images.Sum(image => (long)image.Data.Length);
-        List<GeminiConversationMessage> history = GeminiConversationStore.TrimMedia(lease.History, GeminiApiClient.MAX_INLINE_MEDIA_BYTES - inputMediaBytes);
-
         _logger.LogInformation(
             "Gemini 触发对话：{Session}，发言者 {UserId}，模型 {Model}（effort={Effort}），轮数 [{Turn}/{Limit}]{ResetFlag}，文本 {TextLength} 字，图片 {ImageCount} 张",
             session,
@@ -197,17 +193,19 @@ public sealed class GeminiMessageHandler
 
         GeminiGenerateRequest request = new()
         {
-            BaseUrl            = config.BaseUrl,
-            ProxyUrl           = config.ProxyUrl,
-            ApiKey             = apiKey,
-            Model              = model,
-            Effort             = effort,
-            SystemPrompt       = settings.SystemPrompt ?? string.Empty,
-            IncludeThoughts    = config.IncludeThoughts,
-            EnableGoogleSearch = config.EnableGoogleSearch,
-            MaxSearchSources   = config.MaxSearchSources,
-            TimeoutSeconds     = config.TimeoutSeconds,
-            Messages           = [.. history, userMessage]
+            BaseUrl               = config.BaseUrl,
+            ProxyUrl              = config.ProxyUrl,
+            ApiKey                = apiKey,
+            Model                 = model,
+            Effort                = effort,
+            SystemPrompt          = settings.SystemPrompt ?? string.Empty,
+            PreviousInteractionId = lease.PreviousInteractionId,
+            Prompt                = input.Prompt,
+            Images                = input.Images,
+            IncludeThoughts       = config.IncludeThoughts,
+            EnableGoogleSearch    = config.EnableGoogleSearch,
+            MaxSearchSources      = config.MaxSearchSources,
+            TimeoutSeconds        = config.TimeoutSeconds
         };
 
         GeminiGenerateResponse response;
@@ -215,16 +213,51 @@ public sealed class GeminiMessageHandler
         {
             response = await _api.GenerateAsync(request, CancellationToken.None);
         }
+        catch (GeminiApiTimeoutException exception)
+        {
+            _logger.LogWarning(
+                "Gemini 请求超时：{Session}，发言者 {UserId}，模型 {Model}，阶段 {Phase}，id={InteractionId}，轮询 {PollCount} 次，已耗时 {ElapsedMs} ms，原因 {Reason}",
+                session,
+                (long)userId,
+                model,
+                exception.Phase,
+                exception.InteractionId ?? "未生成",
+                exception.PollCount,
+                (long)exception.Elapsed.TotalMilliseconds,
+                exception.Message);
+            await FailRequestAsync(e, lease, ticket, model, ReplyTexts.REQUEST_TIMEOUT);
+            return;
+        }
         catch (OperationCanceledException)
         {
-            _logger.LogWarning("Gemini 请求超时：{Session}，发言者 {UserId}，模型 {Model}", session, (long)userId, model);
+            _logger.LogWarning("Gemini 请求被取消：{Session}，发言者 {UserId}，模型 {Model}", session, (long)userId, model);
             await FailRequestAsync(e, lease, ticket, model, ReplyTexts.REQUEST_TIMEOUT);
+            return;
+        }
+        catch (GeminiApiException exception) when (exception.IsContextExpired)
+        {
+            _logger.LogWarning(
+                "Gemini 续聊上下文已失效，已重置本地会话：{Session}，发言者 {UserId}，模型 {Model}，previousId={PreviousInteractionId}，已耗时 {ElapsedMs} ms，原因 {Reason}",
+                session,
+                (long)userId,
+                model,
+                lease.PreviousInteractionId ?? string.Empty,
+                (long)exception.Elapsed.TotalMilliseconds,
+                exception.Message);
+            await FailRequestAsync(e, lease, ticket, model, ReplyTexts.CONTEXT_EXPIRED, invalidateContext: true);
             return;
         }
         catch (GeminiApiException exception)
         {
-            _logger.LogWarning("Gemini 请求失败：{Session}，发言者 {UserId}，模型 {Model}，原因 {Reason}", session, (long)userId, model, exception.Message);
-            await FailRequestAsync(e, lease, ticket, model, ReplyTexts.REQUEST_FAILED);
+            _logger.LogWarning(
+                "Gemini 请求失败：{Session}，发言者 {UserId}，模型 {Model}，阶段 {Phase}，已耗时 {ElapsedMs} ms，原因 {Reason}",
+                session,
+                (long)userId,
+                model,
+                exception.Phase.Length > 0 ? exception.Phase : "unknown",
+                (long)exception.Elapsed.TotalMilliseconds,
+                exception.Message);
+            await FailRequestAsync(e, lease, ticket, model, ReplyTexts.REQUEST_FAILED, usage: exception.Usage);
             return;
         }
         catch (Exception exception)
@@ -239,21 +272,29 @@ public sealed class GeminiMessageHandler
         {
             ReleaseTurn(lease, ticket);
             await _usage.RecordAsync(model, succeeded: false, response.Usage, costUsd);
-            _logger.LogWarning("Gemini 返回空内容：{Session}，发言者 {UserId}，模型 {Model}", session, (long)userId, model);
+            _logger.LogWarning(
+                "Gemini 返回空内容：{Session}，发言者 {UserId}，模型 {Model}，id={InteractionId}，状态={Status}",
+                session,
+                (long)userId,
+                model,
+                response.InteractionId,
+                response.IsIncomplete ? "incomplete" : "completed");
             await e.ReplyAsync(new MessageBody(ReplyTexts.EMPTY_RESPONSE));
             return;
         }
 
-        await _usage.RecordAsync(model, succeeded: true, response.Usage, costUsd);
-        IReadOnlyList<GeminiConversationPart> modelParts = response.ModelParts.Count > 0
-            ? response.ModelParts
-            : [new GeminiConversationPart { Text = response.AnswerText }];
-        GeminiConversationMessage modelMessage = new()
+        if (response.IsIncomplete)
         {
-            Role  = "model",
-            Parts = modelParts
-        };
-        _conversations.CommitTurn(lease, userMessage, modelMessage);
+            _logger.LogWarning(
+                "Gemini 响应已截断（status=incomplete），仍发送已生成正文：{Session}，发言者 {UserId}，模型 {Model}，id={InteractionId}",
+                session,
+                (long)userId,
+                model,
+                response.InteractionId);
+        }
+
+        await _usage.RecordAsync(model, succeeded: true, response.Usage, costUsd);
+        _conversations.CommitTurn(lease, response.InteractionId);
 
         string markdown = GeminiReplyFormatter.BuildMarkdown(response, config.IncludeThoughts, config.EnableGoogleSearch);
         string footerLeft = GeminiReplyFormatter.BuildFooterLeft(model, effort);
@@ -269,11 +310,12 @@ public sealed class GeminiMessageHandler
         }
 
         _logger.LogInformation(
-            "Gemini 回复完成：{Session}，发言者 {UserId}，轮数 [{Turn}/{Limit}]，回复 {AnswerLength} 字，耗时 {ElapsedMs} ms，{Usage}",
+            "Gemini 回复完成：{Session}，发言者 {UserId}，轮数 [{Turn}/{Limit}]，轮询 {PollCount} 次，回复 {AnswerLength} 字，总耗时 {ElapsedMs} ms，{Usage}",
             session,
             (long)userId,
             lease.TurnNumber,
             lease.TurnLimit,
+            response.PollCount,
             response.AnswerText.Length,
             (long)response.Elapsed.TotalMilliseconds,
             response.Usage?.FormatSummary(response.Elapsed, costUsd) ?? "未返回 token 用量");
@@ -302,32 +344,27 @@ public sealed class GeminiMessageHandler
     private static bool HasImageOrReply(MessageBody body) =>
         body.OfType<ImageSegment>().Any() || body.OfType<ReplySegment>().Any();
 
-    private static GeminiConversationMessage BuildUserMessage(GeminiInputReadResult input)
-    {
-        List<GeminiConversationPart> parts = [];
-        if (input.Prompt.Length > 0)
-            parts.Add(new GeminiConversationPart { Text = input.Prompt });
-        foreach (GeminiMediaPart media in input.Images)
-            parts.Add(new GeminiConversationPart { Media = media });
-
-        return new GeminiConversationMessage
-        {
-            Role  = "user",
-            Parts = parts
-        };
-    }
-
     // 本轮未产生回复：释放会话与冷却占用，不计入轮数也不开始冷却。
-    private void ReleaseTurn(GeminiTurnLease lease, CooldownTicket ticket)
+    private void ReleaseTurn(GeminiTurnLease lease, CooldownTicket ticket, bool invalidateContext = false)
     {
-        _conversations.AbortTurn(lease);
+        _conversations.AbortTurn(lease, invalidateContext);
         _cooldown.Release(ticket);
     }
 
-    private async Task FailRequestAsync(MessageReceivedEvent e, GeminiTurnLease lease, CooldownTicket ticket, string model, string reply)
+    private async Task FailRequestAsync(
+        MessageReceivedEvent e,
+        GeminiTurnLease      lease,
+        CooldownTicket       ticket,
+        string               model,
+        string               reply,
+        GeminiUsageMetadata? usage             = null,
+        bool                 invalidateContext = false)
     {
-        ReleaseTurn(lease, ticket);
-        await _usage.RecordAsync(model, succeeded: false, usage: null, costUsd: 0m);
+        ReleaseTurn(lease, ticket, invalidateContext);
+        decimal costUsd = usage is null
+            ? 0m
+            : GeminiPricing.EstimateCostUsd(model, usage, DateOnly.FromDateTime(_time.GetUtcNow().UtcDateTime));
+        await _usage.RecordAsync(model, succeeded: false, usage, costUsd);
         await e.ReplyAsync(new MessageBody(reply));
     }
 

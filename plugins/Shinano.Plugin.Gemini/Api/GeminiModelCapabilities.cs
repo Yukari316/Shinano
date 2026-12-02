@@ -3,10 +3,9 @@ using System.Collections.Frozen;
 namespace Shinano.Plugin.Gemini.Api;
 
 /// <summary>
-/// Gemini 模型思考深度（effort / <c>thinkingLevel</c>）能力映射。
-/// 官方 <c>GET /v1beta/models</c> 只返回布尔字段 <c>thinking</c> 而非具体档位枚举，
+/// Gemini 模型思考深度（effort / <c>thinking_level</c>）能力映射与对话模型筛选规则。
+/// 官方 <c>GET /v1beta/models</c> 只返回布尔字段 <c>thinking</c> 而非具体档位枚举，也不提供 Interactions API 专用标记，
 /// 因此结合 API 返回的 <c>thinking</c> 标记与已知模型族规则表确定可选档位，未知新模型安全回退全集。
-/// 规则表按 Gemini 官方 thinking 文档的「各模型支持的 thinking level」核对（2026-11）。
 /// </summary>
 public static class GeminiModelCapabilities
 {
@@ -16,7 +15,7 @@ public static class GeminiModelCapabilities
     /// <summary>默认思考深度。</summary>
     public const string DEFAULT_EFFORT = EFFORT_MEDIUM;
 
-    /// <summary>不显式传递 <c>thinkingLevel</c>，由模型默认值决定。</summary>
+    /// <summary>不显式传递 <c>thinking_level</c>，由模型默认值决定。</summary>
     public const string EFFORT_DEFAULT = "default";
 
     /// <summary>最低思考深度。</summary>
@@ -42,6 +41,21 @@ public static class GeminiModelCapabilities
     private static readonly string[] MinimalOrHighEfforts = [EFFORT_DEFAULT, EFFORT_MINIMAL, EFFORT_HIGH];
     private static readonly string[] LegacyThinkingOnly   = [EFFORT_DEFAULT];
     private static readonly string[] AllEfforts           = [EFFORT_DEFAULT, EFFORT_MINIMAL, EFFORT_LOW, EFFORT_MEDIUM, EFFORT_HIGH, EFFORT_XHIGH];
+
+    // 官方 /v1beta/models 会把 agent（需走 agent 字段而非 model 字段）与纯音乐模型一并列为 generateContent，下拉列表中予以排除。
+    private static readonly string[] ExcludedChatModelPrefixes =
+    [
+        "deep-research-",
+        "antigravity-",
+        "lyria-"
+    ];
+
+    // 语音合成与语音转写专用模型不适用于文本对话下拉列表。
+    private static readonly string[] ExcludedChatModelSegments =
+    [
+        "-tts",
+        "-transcribe"
+    ];
 
     private static readonly FrozenSet<string> ExplicitThinkingLevels = new[]
     {
@@ -74,17 +88,11 @@ public static class GeminiModelCapabilities
             Prefixes = ["gemini-3-", "gemini-3."],
             Efforts  = MinimalToHighEfforts
         },
-        // generateContent 上的 Gemini 2.5 使用旧版 thinkingBudget 而非 thinkingLevel，只提供「默认（不传 thinkingLevel）」避免触发 400。
+        // Gemini 2.5 不使用 thinking_level，只保留「默认（不传 thinking_level）」。
         new()
         {
             Prefixes = ["gemini-2.5-"],
             Efforts  = LegacyThinkingOnly
-        },
-        new()
-        {
-            Prefixes                = ["gemini-2.0-", "gemini-1.5-", "gemini-1.0-"],
-            Efforts                 = [],
-            OnlyWhenThinkingUnknown = true
         }
     ];
 
@@ -96,6 +104,27 @@ public static class GeminiModelCapabilities
         return trimmed.StartsWith(MODELS_PREFIX, StringComparison.OrdinalIgnoreCase)
             ? trimmed[MODELS_PREFIX.Length..]
             : trimmed;
+    }
+
+    /// <summary>判断从官方模型目录拉取到的模型是否适合展示在文本对话下拉列表中（排除 agent、语音、音乐与转写专用模型）。</summary>
+    public static bool IsListedChatModel(string modelId)
+    {
+        string id = NormalizeModelId(modelId);
+        if (id.Length == 0) return false;
+
+        foreach (string prefix in ExcludedChatModelPrefixes)
+        {
+            if (id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        foreach (string segment in ExcludedChatModelSegments)
+        {
+            if (id.Contains(segment, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>按最长前缀匹配返回指定模型允许选择的 effort 档位列表；空数组表示该模型不支持思考配置。</summary>
@@ -111,7 +140,6 @@ public static class GeminiModelCapabilities
 
         foreach (EffortRule rule in EffortRules)
         {
-            if (rule.OnlyWhenThinkingUnknown && thinking is not null) continue;
             foreach (string prefix in rule.Prefixes)
             {
                 if (prefix.Length > bestPrefixLength
@@ -150,7 +178,7 @@ public static class GeminiModelCapabilities
         return DefaultEffortFor(modelId, thinking);
     }
 
-    /// <summary>判断该 effort 是否需要作为显式 <c>thinkingLevel</c> 传给 Gemini API。</summary>
+    /// <summary>判断该 effort 是否需要作为显式 <c>thinking_level</c> 传给 Gemini Interactions API。</summary>
     public static bool IsExplicitThinkingLevel(string? effort) =>
         effort is not null && ExplicitThinkingLevels.Contains(effort);
 
@@ -160,8 +188,7 @@ public static class GeminiModelCapabilities
 
     private sealed class EffortRule
     {
-        public required string[] Prefixes                { get; init; }
-        public required string[] Efforts                 { get; init; }
-        public          bool     OnlyWhenThinkingUnknown { get; init; }
+        public required string[] Prefixes { get; init; }
+        public required string[] Efforts  { get; init; }
     }
 }

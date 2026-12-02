@@ -12,7 +12,7 @@ public sealed class GeminiModelInfo
     /// <summary>模型简介。</summary>
     public string Description { get; init; } = string.Empty;
 
-    /// <summary>API 报告是否支持思考；部分中转未返回该字段时为 null。</summary>
+    /// <summary>API 报告是否支持思考；未返回该字段时为 null。</summary>
     public bool? Thinking { get; init; }
 
     /// <summary>该模型可选的 effort 列表；为空表示不支持思考配置。</summary>
@@ -29,30 +29,7 @@ public sealed class GeminiMediaPart
     public required byte[] Data { get; init; }
 }
 
-/// <summary>对话历史中的单个消息段。</summary>
-public sealed class GeminiConversationPart
-{
-    /// <summary>文本内容。</summary>
-    public string? Text { get; init; }
-
-    /// <summary>内联媒体内容。</summary>
-    public GeminiMediaPart? Media { get; init; }
-
-    /// <summary>Gemini 3/4 模型返回并要求在多轮历史中回传的思考签名。</summary>
-    public string? ThoughtSignature { get; init; }
-}
-
-/// <summary>对话历史中的一条消息（<c>user</c> 或 <c>model</c>）。</summary>
-public sealed class GeminiConversationMessage
-{
-    /// <summary>角色（<c>user</c> 或 <c>model</c>）。</summary>
-    public required string Role { get; init; }
-
-    /// <summary>消息段列表。</summary>
-    public required IReadOnlyList<GeminiConversationPart> Parts { get; init; }
-}
-
-/// <summary>调用 Gemini <c>generateContent</c> 的完整请求参数。</summary>
+/// <summary>调用官方 Gemini Interactions API 的完整请求参数。</summary>
 public sealed class GeminiGenerateRequest
 {
     /// <summary>API 根地址。</summary>
@@ -67,11 +44,20 @@ public sealed class GeminiGenerateRequest
     /// <summary>模型 ID。</summary>
     public required string Model { get; init; }
 
-    /// <summary>思考深度配置值；空字符串表示关闭思考配置，不发送 <c>thinkingConfig</c>（含思考摘要）。</summary>
+    /// <summary>思考深度配置值；空字符串表示关闭思考配置，不发送思考参数。</summary>
     public string Effort { get; init; } = string.Empty;
 
     /// <summary>可选系统提示词。</summary>
     public string SystemPrompt { get; init; } = string.Empty;
+
+    /// <summary>续聊时引用的上一轮交互 ID；新对话第 1 轮为 null。</summary>
+    public string? PreviousInteractionId { get; init; }
+
+    /// <summary>本轮提问文本（仅发送图片时可为空）。</summary>
+    public string Prompt { get; init; } = string.Empty;
+
+    /// <summary>本轮附带的图片列表。</summary>
+    public IReadOnlyList<GeminiMediaPart> Images { get; init; } = [];
 
     /// <summary>是否请求模型返回思考摘要。</summary>
     public bool IncludeThoughts { get; init; }
@@ -82,11 +68,8 @@ public sealed class GeminiGenerateRequest
     /// <summary>参考来源最大返回条数。</summary>
     public int MaxSearchSources { get; init; } = 5;
 
-    /// <summary>请求超时秒数。</summary>
+    /// <summary>整轮交互总等待超时秒数。</summary>
     public int TimeoutSeconds { get; init; } = 120;
-
-    /// <summary>包含历史轮次与本轮提问的完整消息列表。</summary>
-    public required IReadOnlyList<GeminiConversationMessage> Messages { get; init; }
 }
 
 /// <summary>Google Search Grounding 返回的一条去重参考来源。</summary>
@@ -163,17 +146,17 @@ public sealed class GeminiUsageMetadata
     }
 }
 
-/// <summary>Gemini <c>generateContent</c> 解析结果。</summary>
+/// <summary>Gemini Interactions API 解析结果。</summary>
 public sealed class GeminiGenerateResponse
 {
+    /// <summary>本轮交互的服务端 ID，供下一轮通过 <c>previous_interaction_id</c> 续聊。</summary>
+    public required string InteractionId { get; init; }
+
     /// <summary>模型最终回答 Markdown 文本。</summary>
     public required string AnswerText { get; init; }
 
     /// <summary>可选思考摘要文本（未开启或模型未返回时为空）。</summary>
     public string ThoughtSummary { get; init; } = string.Empty;
-
-    /// <summary>需保留在多轮上下文中的 model 消息段（保留 <c>thoughtSignature</c>）。</summary>
-    public required IReadOnlyList<GeminiConversationPart> ModelParts { get; init; }
 
     /// <summary>联网搜索去重后的参考来源列表。</summary>
     public IReadOnlyList<GeminiSearchSource> Sources { get; init; } = [];
@@ -181,20 +164,86 @@ public sealed class GeminiGenerateResponse
     /// <summary>上游返回的 token 用量统计；未返回时为 null。</summary>
     public GeminiUsageMetadata? Usage { get; init; }
 
-    /// <summary>本次 API 调用耗时。</summary>
+    /// <summary>本次交互从提交到终态的总耗时。</summary>
     public TimeSpan Elapsed { get; init; }
+
+    /// <summary>本次交互执行的轮询次数。</summary>
+    public int PollCount { get; init; }
+
+    /// <summary>上游是否以 <c>incomplete</c>（如触及输出上限截断）状态结束。</summary>
+    public bool IsIncomplete { get; init; }
 }
 
-/// <summary>Gemini REST API 返回非成功状态或响应无效时的异常。</summary>
+/// <summary>Gemini API 返回非成功状态、网络异常或响应无效时的异常。</summary>
 public sealed class GeminiApiException : Exception
 {
     /// <summary>创建异常。</summary>
-    public GeminiApiException(string message, int? statusCode = null, Exception? innerException = null)
+    public GeminiApiException(
+        string               message,
+        int?                 statusCode       = null,
+        Exception?           innerException   = null,
+        string?              errorCode        = null,
+        bool                 isContextExpired = false,
+        GeminiUsageMetadata? usage            = null,
+        TimeSpan             elapsed          = default,
+        string               phase            = "")
         : base(message, innerException)
     {
-        StatusCode = statusCode;
+        StatusCode       = statusCode;
+        ErrorCode        = errorCode;
+        IsContextExpired = isContextExpired;
+        Usage            = usage;
+        Elapsed          = elapsed;
+        Phase            = phase;
     }
 
     /// <summary>上游 HTTP 状态码；网络或解析错误时为 null。</summary>
     public int? StatusCode { get; }
+
+    /// <summary>上游错误体中的错误码（如 <c>not_found</c>）；不可用时为 null。</summary>
+    public string? ErrorCode { get; }
+
+    /// <summary>是否因续聊携带的 <c>previous_interaction_id</c> 在上游已失效（404）而失败。</summary>
+    public bool IsContextExpired { get; }
+
+    /// <summary>交互以失败或取消结束时上游仍可能返回的 token 用量。</summary>
+    public GeminiUsageMetadata? Usage { get; }
+
+    /// <summary>失败前已等待的耗时。</summary>
+    public TimeSpan Elapsed { get; }
+
+    /// <summary>失败所处的请求阶段（如 <c>create</c>、<c>poll</c>、<c>models</c>）。</summary>
+    public string Phase { get; }
+}
+
+/// <summary>Gemini 交互请求或轮询超出设定超时上限时抛出的异常。</summary>
+public sealed class GeminiApiTimeoutException : Exception
+{
+    /// <summary>创建超时异常。</summary>
+    public GeminiApiTimeoutException(
+        string     message,
+        string?    interactionId,
+        TimeSpan   elapsed,
+        int        pollCount,
+        string     phase,
+        Exception? innerException = null)
+        : base(message, innerException)
+    {
+        InteractionId = interactionId;
+        Elapsed       = elapsed;
+        PollCount     = pollCount;
+        Phase         = phase;
+    }
+
+    /// <summary>已提交的交互 ID；提交阶段即超时时为 null。</summary>
+    public string? InteractionId { get; }
+
+    /// <summary>触发超时前已等待的耗时。</summary>
+    public TimeSpan Elapsed { get; }
+
+    /// <summary>触发超时前已执行的轮询次数。</summary>
+    public int PollCount { get; }
+
+    /// <summary>触发超时所处的阶段（<c>create</c> 或 <c>poll</c>）。</summary>
+    public string Phase { get; }
 }

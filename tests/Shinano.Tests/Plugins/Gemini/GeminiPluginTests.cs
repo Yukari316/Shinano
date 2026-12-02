@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -9,18 +10,18 @@ using Sora.Core.Types;
 
 namespace Shinano.Tests.Plugins.Gemini;
 
-/// <summary>Gemini 对话插件核心契约单元测试：模型能力表、REST 协议构造/解析、内存多轮与媒体上限、冷却与回复拼装。</summary>
+/// <summary>Gemini 对话插件核心契约单元测试：模型能力表、Interactions API 协议构造/解析/轮询/超时取消、服务端会话引用、冷却与回复拼装。</summary>
 public sealed class GeminiPluginTests
 {
     private static readonly TimeSpan ConversationTimeout = TimeSpan.FromMinutes(30);
 
     [Fact]
-    public void ModelCapabilities_MapsEffortsPerModelFamilyAndThinkingFlag()
+    public void ModelCapabilities_MapsEffortsPerModelFamilyAndFiltersNonChatModels()
     {
         Assert.Equal(["default", "low", "medium", "high", "xhigh"], GeminiModelCapabilities.GetAllowedEfforts("gemini-4-hydrogen"));
         Assert.Equal(["default", "low", "medium", "high", "xhigh"], GeminiModelCapabilities.GetAllowedEfforts("models/gemini-4-neon"));
         Assert.Equal(["default", "low", "medium", "high"], GeminiModelCapabilities.GetAllowedEfforts("gemini-4-carbon"));
-        // 官方 thinking 文档：3.8 Flash 与 3.1 Pro 不支持 minimal，3.1 Flash-Lite Image 只有 minimal 与 high。
+        // 3.8 Flash 与 3.1 Pro 不支持 minimal，3.1 Flash-Lite Image 只有 minimal 与 high。
         Assert.Equal(["default", "low", "medium", "high"], GeminiModelCapabilities.GetAllowedEfforts("gemini-3.8-flash"));
         Assert.Equal(["default", "low", "medium", "high"], GeminiModelCapabilities.GetAllowedEfforts("gemini-3.1-pro-preview"));
         Assert.Equal(["default", "minimal", "high"], GeminiModelCapabilities.GetAllowedEfforts("gemini-3.1-flash-lite-image"));
@@ -32,11 +33,18 @@ public sealed class GeminiPluginTests
 
         Assert.Equal("medium", GeminiModelCapabilities.NormalizeEffort("gemini-4-carbon", "xhigh"));
         Assert.Equal("default", GeminiModelCapabilities.NormalizeEffort("gemini-2.5-flash", "high"));
-        Assert.Equal(string.Empty, GeminiModelCapabilities.NormalizeEffort("gemini-2.0-flash", "medium"));
-        Assert.Equal(["default", "minimal", "low", "medium", "high", "xhigh"], GeminiModelCapabilities.GetAllowedEfforts("gemini-2.0-flash-thinking", thinking: true));
+        Assert.Equal(["default", "minimal", "low", "medium", "high", "xhigh"], GeminiModelCapabilities.GetAllowedEfforts("gemma-4-31b-it", thinking: true));
         Assert.True(GeminiModelCapabilities.IsExplicitThinkingLevel("MEDIUM"));
         Assert.False(GeminiModelCapabilities.IsExplicitThinkingLevel("default"));
         Assert.False(GeminiModelCapabilities.IsExplicitThinkingLevel(null));
+
+        Assert.True(GeminiModelCapabilities.IsListedChatModel("gemini-4-hydrogen"));
+        Assert.True(GeminiModelCapabilities.IsListedChatModel("gemma-4-31b-it"));
+        Assert.False(GeminiModelCapabilities.IsListedChatModel("deep-research-preview-04-2026"));
+        Assert.False(GeminiModelCapabilities.IsListedChatModel("antigravity-preview-latest"));
+        Assert.False(GeminiModelCapabilities.IsListedChatModel("lyria-3.5"));
+        Assert.False(GeminiModelCapabilities.IsListedChatModel("gemini-3.8-flash-tts"));
+        Assert.False(GeminiModelCapabilities.IsListedChatModel("gemini-3.5-transcribe"));
     }
 
     [Fact]
@@ -76,65 +84,65 @@ public sealed class GeminiPluginTests
     }
 
     [Fact]
-    public void ApiClient_BuildsMultimodalThinkingSearchAndThoughtSignaturePayload()
+    public void ApiClient_BuildsInteractionsCreatePayloadWithMultimodalThinkingSearchAndPreviousId()
     {
         GeminiGenerateRequest request = new()
         {
-            BaseUrl            = "https://example.invalid",
-            ApiKey             = "test-key",
-            Model              = "gemini-4-hydrogen",
-            Effort             = "medium",
-            SystemPrompt       = "你是简洁助手",
+            BaseUrl               = "https://example.invalid",
+            ApiKey                = "test-key",
+            Model                 = "gemini-4-hydrogen",
+            Effort                = "medium",
+            SystemPrompt          = "你是简洁助手",
+            PreviousInteractionId = "v1_prev_turn",
+            Prompt                = "看图",
+            Images =
+            [
+                new GeminiMediaPart
+                {
+                    MediaType = "image/png",
+                    Data      = [1, 2, 3, 4]
+                }
+            ],
             IncludeThoughts    = true,
             EnableGoogleSearch = true,
-            MaxSearchSources   = 3,
-            Messages =
-            [
-                new GeminiConversationMessage
-                {
-                    Role = "user",
-                    Parts =
-                    [
-                        new GeminiConversationPart { Text = "看图" },
-                        new GeminiConversationPart
-                        {
-                            Media = new GeminiMediaPart
-                            {
-                                MediaType = "image/png",
-                                Data      = [1, 2, 3, 4]
-                            }
-                        }
-                    ]
-                },
-                new GeminiConversationMessage
-                {
-                    Role = "model",
-                    Parts =
-                    [
-                        new GeminiConversationPart
-                        {
-                            Text             = "这是一张测试图",
-                            ThoughtSignature = "sig-abc-123"
-                        }
-                    ]
-                }
-            ]
+            MaxSearchSources   = 3
         };
 
-        JsonObject payload = GeminiApiClient.BuildGeneratePayload(request, "gemini-4-hydrogen");
+        JsonObject payload = GeminiApiClient.BuildCreatePayload(request, "gemini-4-hydrogen");
 
-        Assert.Equal("你是简洁助手", payload["systemInstruction"]?["parts"]?[0]?["text"]?.GetValue<string>());
-        Assert.Equal("medium", payload["generationConfig"]?["thinkingConfig"]?["thinkingLevel"]?.GetValue<string>());
-        Assert.True(payload["generationConfig"]?["thinkingConfig"]?["includeThoughts"]?.GetValue<bool>());
-        Assert.NotNull(payload["tools"]?[0]?["google_search"]);
-        Assert.Equal("image/png", payload["contents"]?[0]?["parts"]?[1]?["inlineData"]?["mimeType"]?.GetValue<string>());
-        Assert.Equal("sig-abc-123", payload["contents"]?[1]?["parts"]?[0]?["thoughtSignature"]?.GetValue<string>());
+        Assert.Equal("gemini-4-hydrogen", payload["model"]?.GetValue<string>());
+        Assert.True(payload["background"]?.GetValue<bool>());
+        Assert.True(payload["store"]?.GetValue<bool>());
+        Assert.Equal("v1_prev_turn", payload["previous_interaction_id"]?.GetValue<string>());
+        Assert.Equal("你是简洁助手", payload["system_instruction"]?.GetValue<string>());
+        Assert.Equal("text", payload["input"]?[0]?["type"]?.GetValue<string>());
+        Assert.Equal("看图", payload["input"]?[0]?["text"]?.GetValue<string>());
+        Assert.Equal("image", payload["input"]?[1]?["type"]?.GetValue<string>());
+        Assert.Equal("image/png", payload["input"]?[1]?["mime_type"]?.GetValue<string>());
+        Assert.Equal(Convert.ToBase64String([1, 2, 3, 4]), payload["input"]?[1]?["data"]?.GetValue<string>());
+        Assert.Equal("medium", payload["generation_config"]?["thinking_level"]?.GetValue<string>());
+        Assert.Equal("auto", payload["generation_config"]?["thinking_summaries"]?.GetValue<string>());
+        Assert.Equal("google_search", payload["tools"]?[0]?["type"]?.GetValue<string>());
+
+        // 关闭思考摘要时显式传 none。
+        GeminiGenerateRequest noSummary = new()
+        {
+            BaseUrl         = "https://example.invalid",
+            ApiKey          = "test-key",
+            Model           = "gemini-4-hydrogen",
+            Effort          = "high",
+            Prompt          = "你好",
+            IncludeThoughts = false
+        };
+        JsonObject noSummaryPayload = GeminiApiClient.BuildCreatePayload(noSummary, "gemini-4-hydrogen");
+        Assert.Equal("none", noSummaryPayload["generation_config"]?["thinking_summaries"]?.GetValue<string>());
+        Assert.Null(noSummaryPayload["previous_interaction_id"]);
     }
 
     [Fact]
-    public void ApiClient_OmitsThinkingConfigWhenEffortIsDisabled()
+    public void ApiClient_OmitsGenerationConfigWhenEffortIsDisabled()
     {
-        // 模型列表标记 thinking=false 的模型保存为空 effort；即使模型名未知（按规则会回退全部档位）且开启了思考摘要，也不发送 thinkingConfig。
+        // 模型列表标记 thinking=false 的模型保存为空 effort；即使开启了思考摘要也不发送 generation_config。
         GeminiGenerateRequest request = new()
         {
             BaseUrl         = "https://example.invalid",
@@ -142,78 +150,80 @@ public sealed class GeminiPluginTests
             Model           = "gemma-test-model",
             Effort          = string.Empty,
             IncludeThoughts = true,
-            Messages        = [UserText("你好")]
+            Prompt          = "你好"
         };
 
-        JsonObject payload = GeminiApiClient.BuildGeneratePayload(request, "gemma-test-model");
+        JsonObject payload = GeminiApiClient.BuildCreatePayload(request, "gemma-test-model");
 
-        Assert.Null(payload["generationConfig"]);
+        Assert.Null(payload["generation_config"]);
     }
 
     [Fact]
-    public void ApiClient_ParsesThoughtSummarySignatureAndDeduplicatedSources()
+    public void ApiClient_ParsesInteractionsStepsThoughtsSourcesUsageAndTerminalStates()
     {
         const string RESPONSE_JSON = """
             {
-              "candidates": [
+              "id": "v1_interaction_01",
+              "status": "completed",
+              "steps": [
                 {
-                  "content": {
-                    "role": "model",
-                    "parts": [
-                      { "thought": true, "text": "先分析用户问题", "thoughtSignature": "sig-from-thought" },
-                      { "text": "最终回答内容" }
-                    ]
-                  },
-                  "groundingMetadata": {
-                    "groundingChunks": [
-                      { "web": { "uri": "https://docs.example.com/a", "title": "文档 A" } },
-                      { "web": { "uri": "https://docs.example.com/a", "title": "重复文档 A" } },
-                      { "web": { "uri": "https://news.example.org/b", "title": "新闻 B" } },
-                      { "web": { "uri": "https://blog.example.net/c", "title": "博客 C" } }
-                    ]
-                  }
-                }
-              ]
-            }
-            """;
-
-        GeminiGenerateResponse parsed = GeminiApiClient.ParseGenerateResponse(RESPONSE_JSON, maxSearchSources: 2);
-
-        Assert.Equal("最终回答内容", parsed.AnswerText);
-        Assert.Equal("先分析用户问题", parsed.ThoughtSummary);
-        Assert.Single(parsed.ModelParts);
-        Assert.Equal("最终回答内容", parsed.ModelParts[0].Text);
-        Assert.Equal("sig-from-thought", parsed.ModelParts[0].ThoughtSignature);
-        Assert.Equal(2, parsed.Sources.Count);
-        Assert.Equal("docs.example.com", parsed.Sources[0].Domain);
-        Assert.Equal("news.example.org", parsed.Sources[1].Domain);
-    }
-
-    [Fact]
-    public void ApiClient_ParsesUsageMetadataCacheAndEstimatesCost()
-    {
-        const string RESPONSE_JSON = """
-            {
-              "candidates": [
+                  "type": "user_input",
+                  "content": [{ "type": "text", "text": "用户提问不应混入回答" }]
+                },
                 {
-                  "content": {
-                    "role": "model",
-                    "parts": [{ "text": "测试回答" }]
-                  }
+                  "type": "thought",
+                  "signature": "sig-01",
+                  "summary": [
+                    { "type": "text", "text": "第一步分析" },
+                    { "type": "text", "text": "第二步归纳" }
+                  ]
+                },
+                {
+                  "type": "google_search_call",
+                  "arguments": { "queries": ["测试检索"] }
+                },
+                {
+                  "type": "model_output",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "最终回答内容",
+                      "annotations": [
+                        { "type": "url_citation", "url": "https://docs.example.com/a", "title": "文档 A" },
+                        { "type": "url_citation", "url": "https://docs.example.com/a", "title": "重复文档 A" },
+                        { "type": "url_citation", "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/xyz", "title": "news.example.org" },
+                        { "type": "url_citation", "url": "https://blog.example.net/c", "title": "博客 C" }
+                      ]
+                    }
+                  ]
                 }
               ],
-              "usageMetadata": {
-                "promptTokenCount": 1000,
-                "cachedContentTokenCount": 400,
-                "candidatesTokenCount": 300,
-                "thoughtsTokenCount": 200,
-                "totalTokenCount": 1500
+              "usage": {
+                "total_input_tokens": 1000,
+                "total_cached_tokens": 400,
+                "total_output_tokens": 300,
+                "total_thought_tokens": 200,
+                "total_tokens": 1500
               }
             }
             """;
 
         TimeSpan elapsed = TimeSpan.FromSeconds(10);
-        GeminiGenerateResponse parsed = GeminiApiClient.ParseGenerateResponse(RESPONSE_JSON, maxSearchSources: 5, elapsed);
+        GeminiGenerateResponse parsed = GeminiApiClient.ParseInteractionResponse(
+            RESPONSE_JSON,
+            expectedInteractionId: "v1_fallback",
+            maxSearchSources: 2,
+            elapsed,
+            pollCount: 3);
+
+        Assert.Equal("v1_interaction_01", parsed.InteractionId);
+        Assert.False(parsed.IsIncomplete);
+        Assert.Equal(3, parsed.PollCount);
+        Assert.Equal("最终回答内容", parsed.AnswerText);
+        Assert.Equal("第一步分析\n\n第二步归纳", parsed.ThoughtSummary);
+        Assert.Equal(2, parsed.Sources.Count);
+        Assert.Equal("docs.example.com", parsed.Sources[0].Domain);
+        Assert.Equal("news.example.org", parsed.Sources[1].Domain);
 
         Assert.NotNull(parsed.Usage);
         Assert.Equal(1000, parsed.Usage.PromptTokens);
@@ -230,44 +240,278 @@ public sealed class GeminiPluginTests
         Assert.Equal(0.00468m, cost);
         Assert.Equal(0m, GeminiPricing.EstimateCostUsd("unknown-custom-model", parsed.Usage, billingDate));
         Assert.Equal("输入 1000（缓存 400） / 输出 300 / 思考 200 / 总计 1500 tokens，速度 50.0 tok/s，费用 $0.0047", parsed.Usage.FormatSummary(elapsed, cost));
+
+        // incomplete 状态保留截断前正文并标记 IsIncomplete。
+        const string INCOMPLETE_JSON = """
+            {
+              "id": "v1_inc",
+              "status": "incomplete",
+              "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "截断正文" }] }],
+              "usage": { "total_input_tokens": 100, "total_output_tokens": 50, "total_tokens": 150 }
+            }
+            """;
+        GeminiGenerateResponse incomplete = GeminiApiClient.ParseInteractionResponse(INCOMPLETE_JSON, "v1_inc", maxSearchSources: 5);
+        Assert.True(incomplete.IsIncomplete);
+        Assert.Equal("截断正文", incomplete.AnswerText);
+        Assert.Equal(150, incomplete.Usage?.TotalTokens);
+
+        // failed 状态抛出异常但携带已消费 usage。
+        const string FAILED_JSON = """
+            {
+              "id": "v1_fail",
+              "status": "failed",
+              "error": { "code": "internal", "message": "上游推理中断" },
+              "usage": { "total_input_tokens": 50, "total_thought_tokens": 100, "total_tokens": 150 }
+            }
+            """;
+        GeminiApiException failed = Assert.Throws<GeminiApiException>(() => GeminiApiClient.ParseInteractionResponse(FAILED_JSON, "v1_fail", 5));
+        Assert.Contains("上游推理中断", failed.Message);
+        Assert.Equal("internal", failed.ErrorCode);
+        Assert.Equal(150, failed.Usage?.TotalTokens);
     }
 
     [Fact]
-    public async Task ApiClient_ListModelsFiltersGenerateContentAndUsesHeaderKey()
+    public async Task ApiClient_PollsBackgroundInteractionWithProgressiveIntervalTransientToleranceAndRateLimitBackoff()
+    {
+        FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 2, 10, 0, 0, TimeSpan.Zero));
+        List<TimeSpan> recordedDelays = [];
+        int pollAttempt = 0;
+
+        using GeminiApiClient client = new(
+            NullLogger<GeminiApiClient>.Instance,
+            time,
+            handlerFactory: _ => new StubHttpMessageHandler(request =>
+            {
+                if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/v1beta/interactions")
+                {
+                    return JsonResponse(HttpStatusCode.OK, """{"id":"v1_job_1","status":"in_progress"}""");
+                }
+
+                Assert.Equal(HttpMethod.Get, request.Method);
+                Assert.Equal("/v1beta/interactions/v1_job_1", request.RequestUri?.AbsolutePath);
+                pollAttempt++;
+                return pollAttempt switch
+                {
+                    1 => JsonResponse(HttpStatusCode.OK, """{"id":"v1_job_1","status":"in_progress"}"""),
+                    2 => JsonResponse(HttpStatusCode.ServiceUnavailable, """{"error":{"message":"backend busy"}}"""),
+                    3 => JsonResponse(HttpStatusCode.TooManyRequests, """{"error":{"message":"rate limit"}}"""),
+                    4 => JsonResponse(HttpStatusCode.TooManyRequests, """{"error":{"message":"rate limit"}}"""),
+                    5 => JsonResponse(HttpStatusCode.OK, """{"id":"v1_job_1","status":"in_progress"}"""),
+                    6 => JsonResponse(HttpStatusCode.OK, """{"id":"v1_job_1","status":"in_progress"}"""),
+                    _ => JsonResponse(
+                        HttpStatusCode.OK,
+                        """
+                        {
+                          "id": "v1_job_1",
+                          "status": "completed",
+                          "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "完成回答" }] }],
+                          "usage": { "total_input_tokens": 10, "total_output_tokens": 20, "total_tokens": 30 }
+                        }
+                        """)
+                };
+            }),
+            delayAsync: (delay, _) =>
+            {
+                recordedDelays.Add(delay);
+                time.Advance(delay);
+                return Task.CompletedTask;
+            });
+
+        GeminiGenerateResponse response = await client.GenerateAsync(
+            new GeminiGenerateRequest
+            {
+                BaseUrl        = "https://api.example.test",
+                ApiKey         = "secret-token",
+                Model          = "gemini-4-hydrogen",
+                Effort         = "high",
+                Prompt         = "测试轮询",
+                TimeoutSeconds = 120
+            },
+            CancellationToken.None);
+
+        Assert.Equal("v1_job_1", response.InteractionId);
+        Assert.Equal("完成回答", response.AnswerText);
+        Assert.Equal(7, response.PollCount);
+        // 前 15 秒为 2s，遇到两次 429 分别退避 5s、10s，15 秒后恒定维持 5s 不拉长到 10s。
+        Assert.Equal(
+            [
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(5),
+                TimeSpan.FromSeconds(10),
+                TimeSpan.FromSeconds(5),
+                TimeSpan.FromSeconds(5)
+            ],
+            recordedDelays);
+    }
+
+    [Fact]
+    public async Task ApiClient_CancelsBackgroundInteractionWhenTotalTimeoutExpires()
+    {
+        FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 2, 10, 0, 0, TimeSpan.Zero));
+        int cancelCalls = 0;
+
+        using GeminiApiClient client = new(
+            NullLogger<GeminiApiClient>.Instance,
+            time,
+            handlerFactory: _ => new StubHttpMessageHandler(request =>
+            {
+                if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/v1beta/interactions")
+                    return JsonResponse(HttpStatusCode.OK, """{"id":"v1_slow_job","status":"in_progress"}""");
+
+                if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/v1beta/interactions/v1_slow_job/cancel")
+                {
+                    cancelCalls++;
+                    return JsonResponse(HttpStatusCode.OK, """{"id":"v1_slow_job","status":"cancelled"}""");
+                }
+
+                return JsonResponse(HttpStatusCode.OK, """{"id":"v1_slow_job","status":"in_progress"}""");
+            }),
+            delayAsync: (delay, _) =>
+            {
+                time.Advance(delay);
+                return Task.CompletedTask;
+            });
+
+        GeminiApiTimeoutException timeout = await Assert.ThrowsAsync<GeminiApiTimeoutException>(() =>
+            client.GenerateAsync(
+                new GeminiGenerateRequest
+                {
+                    BaseUrl        = "https://api.example.test",
+                    ApiKey         = "secret-token",
+                    Model          = "gemini-4-hydrogen",
+                    Prompt         = "超时测试",
+                    TimeoutSeconds = 10
+                },
+                CancellationToken.None));
+
+        Assert.Equal("v1_slow_job", timeout.InteractionId);
+        Assert.Equal("poll", timeout.Phase);
+        Assert.Equal(1, cancelCalls);
+    }
+
+    [Fact]
+    public async Task ApiClient_DistinguishesContextExpired404FromModelNotFoundAndFormatsInnerExceptions()
+    {
+        // 续聊携带 previous_interaction_id 且 404 非模型错误 -> 标记 IsContextExpired。
+        using GeminiApiClient expiredClient = new(
+            NullLogger<GeminiApiClient>.Instance,
+            handlerFactory: _ => new StubHttpMessageHandler(_ =>
+                JsonResponse(HttpStatusCode.NotFound, """{"error":{"message":"Requested entity was not found.","code":"not_found"}}""")));
+
+        GeminiApiException expired = await Assert.ThrowsAsync<GeminiApiException>(() =>
+            expiredClient.GenerateAsync(
+                new GeminiGenerateRequest
+                {
+                    BaseUrl               = "https://api.example.test",
+                    ApiKey                = "secret-token",
+                    Model                 = "gemini-4-hydrogen",
+                    PreviousInteractionId = "v1_expired_id",
+                    Prompt                = "继续聊"
+                },
+                CancellationToken.None));
+
+        Assert.True(expired.IsContextExpired);
+        Assert.Equal(404, expired.StatusCode);
+        Assert.Equal("not_found", expired.ErrorCode);
+
+        // 模型不存在返回的 404 不应误判为上下文失效。
+        using GeminiApiClient missingModelClient = new(
+            NullLogger<GeminiApiClient>.Instance,
+            handlerFactory: _ => new StubHttpMessageHandler(_ =>
+                JsonResponse(
+                    HttpStatusCode.NotFound,
+                    """{"error":{"message":"This model models/gemini-2.5-flash is no longer available to new users.","code":"not_found"}}""")));
+
+        GeminiApiException modelError = await Assert.ThrowsAsync<GeminiApiException>(() =>
+            missingModelClient.GenerateAsync(
+                new GeminiGenerateRequest
+                {
+                    BaseUrl               = "https://api.example.test",
+                    ApiKey                = "secret-token",
+                    Model                 = "gemini-2.5-flash",
+                    PreviousInteractionId = "v1_valid_id",
+                    Prompt                = "继续聊"
+                },
+                CancellationToken.None));
+
+        Assert.False(modelError.IsContextExpired);
+
+        // 网络异常保留完整 InnerException 链与阶段信息。
+        using GeminiApiClient brokenClient = new(
+            NullLogger<GeminiApiClient>.Instance,
+            handlerFactory: _ => new StubHttpMessageHandler(_ =>
+                throw new HttpRequestException(
+                    HttpRequestError.ResponseEnded,
+                    "An error occurred while sending the request.",
+                    new IOException("The response ended prematurely.", new SocketException((int)SocketError.ConnectionReset)))));
+
+        GeminiApiException networkError = await Assert.ThrowsAsync<GeminiApiException>(() =>
+            brokenClient.GenerateAsync(
+                new GeminiGenerateRequest
+                {
+                    BaseUrl = "https://api.example.test",
+                    ApiKey  = "secret-token",
+                    Model   = "gemini-4-hydrogen",
+                    Prompt  = "断连测试"
+                },
+                CancellationToken.None));
+
+        Assert.Equal("create", networkError.Phase);
+        Assert.Contains("HttpRequestException(ResponseEnded)", networkError.Message);
+        Assert.Contains("The response ended prematurely.", networkError.Message);
+        Assert.Contains("SocketException(ConnectionReset)", networkError.Message);
+    }
+
+    [Fact]
+    public async Task ApiClient_ListModelsFiltersChatModelsAndUsesHeaderKey()
     {
         string? capturedHeader = null;
         string? capturedUrl = null;
         using GeminiApiClient client = new(
             NullLogger<GeminiApiClient>.Instance,
-            _ => new StubHttpMessageHandler(request =>
+            handlerFactory: _ => new StubHttpMessageHandler(request =>
             {
                 capturedUrl = request.RequestUri?.ToString();
                 capturedHeader = request.Headers.TryGetValues("x-goog-api-key", out IEnumerable<string>? values)
                     ? string.Join(",", values)
                     : null;
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(
-                        """
+                return JsonResponse(
+                    HttpStatusCode.OK,
+                    """
+                    {
+                      "models": [
                         {
-                          "models": [
-                            {
-                              "name": "models/gemini-4-hydrogen",
-                              "displayName": "Gemini 4 Hydrogen",
-                              "thinking": true,
-                              "supportedGenerationMethods": ["generateContent", "countTokens"]
-                            },
-                            {
-                              "name": "models/text-embedding-004",
-                              "displayName": "Embedding",
-                              "supportedGenerationMethods": ["embedContent"]
-                            }
-                          ]
+                          "name": "models/gemini-4-hydrogen",
+                          "displayName": "Gemini 4 Hydrogen",
+                          "thinking": true,
+                          "supportedGenerationMethods": ["generateContent", "countTokens"]
+                        },
+                        {
+                          "name": "models/deep-research-preview-04-2026",
+                          "displayName": "Deep Research Agent",
+                          "thinking": true,
+                          "supportedGenerationMethods": ["generateContent"]
+                        },
+                        {
+                          "name": "models/gemini-3.8-flash-tts",
+                          "displayName": "TTS",
+                          "supportedGenerationMethods": ["generateContent"]
+                        },
+                        {
+                          "name": "models/lyria-3.5",
+                          "displayName": "Lyria",
+                          "supportedGenerationMethods": ["generateContent"]
+                        },
+                        {
+                          "name": "models/text-embedding-004",
+                          "displayName": "Embedding",
+                          "supportedGenerationMethods": ["embedContent"]
                         }
-                        """,
-                        Encoding.UTF8,
-                        "application/json")
-                };
+                      ]
+                    }
+                    """);
             }));
 
         IReadOnlyList<GeminiModelInfo> models = await client.ListModelsAsync(
@@ -284,7 +528,7 @@ public sealed class GeminiPluginTests
     }
 
     [Fact]
-    public void ConversationStore_IsolatesByGroupAndUserAndStartsOverAfterLimit()
+    public void ConversationStore_TracksInteractionIdHandlesClearMidFlightAndInvalidatesExpiredContext()
     {
         GeminiConversationStore store = new(new FakeTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z")));
         GroupId groupA = 10001;
@@ -294,44 +538,49 @@ public sealed class GeminiPluginTests
         // 群内发言者 A 第 1 轮
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease turn1));
         Assert.Equal(1, turn1.TurnNumber);
-        Assert.Empty(turn1.History);
+        Assert.Null(turn1.PreviousInteractionId);
         // 并发请求被拒绝
         Assert.False(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out _));
         // 同群不同发言者 B 互不干扰
         Assert.True(store.TryBeginTurn(groupA, user2, maxTurns: 2, ConversationTimeout, out GeminiTurnLease otherUser));
         store.AbortTurn(otherUser);
 
-        store.CommitTurn(turn1, UserText("我叫小明"), ModelText("你好小明"));
+        store.CommitTurn(turn1, "v1_turn_1");
         Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
+        Assert.Equal("v1_turn_1", store.GetLastInteractionId(groupA, user1));
 
-        // 失败的一轮不破坏已有历史与轮数
+        // 普通失败不破坏已有引用与轮数
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease failed));
+        Assert.Equal("v1_turn_1", failed.PreviousInteractionId);
         store.AbortTurn(failed);
         Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
+        Assert.Equal("v1_turn_1", store.GetLastInteractionId(groupA, user1));
 
-        // 群内发言者 A 第 2 轮（带第 1 轮历史）；达到上限后会话随即释放
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease turn2));
-        Assert.Equal(2, turn2.TurnNumber);
-        Assert.Equal(2, turn2.History.Count);
-        store.CommitTurn(turn2, UserText("我叫什么"), ModelText("你叫小明"));
+        // 上游上下文失效（404）清除本地引用并重置轮数
+        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease expired));
+        store.AbortTurn(expired, invalidateContext: true);
         Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
+        Assert.Null(store.GetLastInteractionId(groupA, user1));
 
-        // 第 3 次提问是新对话的第 1 轮，历史为空
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease turn3));
-        Assert.Equal(1, turn3.TurnNumber);
-        Assert.Empty(turn3.History);
-        store.CommitTurn(turn3, UserText("重新开始"), ModelText("好的"));
-        Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
+        // 重新走完 2 轮上限后会话随即释放
+        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh1));
+        Assert.Equal(1, fresh1.TurnNumber);
+        Assert.Null(fresh1.PreviousInteractionId);
+        store.CommitTurn(fresh1, "v1_fresh_1");
 
-        // 管理员调低上限后，已超出新上限的会话下一次提问同样重新开始
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 1, ConversationTimeout, out GeminiTurnLease lowered));
-        Assert.True(lowered.ResetPrevious);
-        Assert.Empty(lowered.History);
-        store.AbortTurn(lowered);
+        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh2));
+        Assert.Equal(2, fresh2.TurnNumber);
+        Assert.Equal("v1_fresh_1", fresh2.PreviousInteractionId);
+        store.CommitTurn(fresh2, "v1_fresh_2");
+        Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
+        Assert.Null(store.GetLastInteractionId(groupA, user1));
 
-        // 清空上下文
+        // 执行中途收到 #新对话 清空时，完成提交不会把旧上下文回写进来
+        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 4, ConversationTimeout, out GeminiTurnLease inFlight));
         store.Clear(groupA, user1);
+        store.CommitTurn(inFlight, "v1_stale_after_clear");
         Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
+        Assert.Null(store.GetLastInteractionId(groupA, user1));
     }
 
     [Fact]
@@ -343,57 +592,30 @@ public sealed class GeminiPluginTests
         UserId user = 20003;
 
         Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn1));
-        store.CommitTurn(turn1, UserText("第一问"), ModelText("第一答"));
+        store.CommitTurn(turn1, "v1_idle_1");
 
-        // 闲置 29 分钟后继续提问仍带历史，成功回复后重新计时
+        // 闲置 29 分钟后继续提问仍带引用，成功回复后重新计时
         time.Advance(TimeSpan.FromMinutes(29));
         Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn2));
         Assert.Equal(2, turn2.TurnNumber);
-        store.CommitTurn(turn2, UserText("第二问"), ModelText("第二答"));
+        Assert.Equal("v1_idle_1", turn2.PreviousInteractionId);
+        store.CommitTurn(turn2, "v1_idle_2");
 
         time.Advance(TimeSpan.FromMinutes(29));
         Assert.Equal(0, store.PurgeExpired(ConversationTimeout));
         Assert.Equal(2, store.GetCompletedTurns(group, user));
 
-        // 自上一次回复起闲置满 30 分钟：下一次提问清空上下文，后台清理也会释放该会话
+        // 自上一次回复起闲置满 30 分钟：下一次提问重置上下文，后台清理也会释放该会话
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease expired));
         Assert.True(expired.ResetPrevious);
         Assert.Equal(1, expired.TurnNumber);
-        Assert.Empty(expired.History);
+        Assert.Null(expired.PreviousInteractionId);
         // 生成中的会话不被后台清理
         Assert.Equal(0, store.PurgeExpired(ConversationTimeout));
         store.AbortTurn(expired);
         Assert.Equal(1, store.PurgeExpired(ConversationTimeout));
         Assert.Equal(0, store.GetCompletedTurns(group, user));
-    }
-
-    [Fact]
-    public void ConversationStore_TrimsEarliestMediaWhenExceedingBudget()
-    {
-        GeminiConversationStore store = new(new FakeTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z")), maxSessionMediaBytes: 100);
-        GroupId group = default;
-        UserId user = 30001;
-
-        Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease t1));
-        store.CommitTurn(t1, UserImage("图1", bytes: 60), ModelText("收到图1"));
-        Assert.Equal(60, store.GetMediaBytes(group, user));
-
-        Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease t2));
-        store.CommitTurn(t2, UserImage("图2", bytes: 60), ModelText("收到图2"));
-
-        // 超出 100 字节上限后，最早一轮的 60 字节图片被裁剪，保留最新一轮的 60 字节图片。
-        Assert.Equal(60, store.GetMediaBytes(group, user));
-        Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease t3));
-        Assert.Equal(GeminiConversationStore.TRIMMED_MEDIA_PLACEHOLDER, t3.History[0].Parts[1].Text);
-        Assert.Null(t3.History[0].Parts[1].Media);
-        Assert.NotNull(t3.History[2].Parts[1].Media);
-
-        // 发送前按本轮图片占用的余量再裁剪历史：只剩 30 字节余量时最新一轮的历史图片也被替换，原快照不受影响。
-        List<GeminiConversationMessage> fitted = GeminiConversationStore.TrimMedia(t3.History, maxBytes: 30);
-        Assert.Equal(GeminiConversationStore.TRIMMED_MEDIA_PLACEHOLDER, fitted[2].Parts[1].Text);
-        Assert.NotNull(t3.History[2].Parts[1].Media);
-        store.AbortTurn(t3);
     }
 
     [Fact]
@@ -463,9 +685,9 @@ public sealed class GeminiPluginTests
 
         GeminiGenerateResponse response = new()
         {
+            InteractionId  = "v1_fmt",
             AnswerText     = "答案正文",
             ThoughtSummary = "思考一步\n思考二步",
-            ModelParts     = [],
             Sources        = [new GeminiSearchSource { Title = "示例站点", Domain = "example.com" }]
         };
 
@@ -482,36 +704,10 @@ public sealed class GeminiPluginTests
         Assert.Equal("[1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2));
     }
 
-    private static GeminiConversationMessage UserText(string text) =>
-        new()
+    private static HttpResponseMessage JsonResponse(HttpStatusCode statusCode, string json) =>
+        new(statusCode)
         {
-            Role  = "user",
-            Parts = [new GeminiConversationPart { Text = text }]
-        };
-
-    private static GeminiConversationMessage UserImage(string text, int bytes) =>
-        new()
-        {
-            Role = "user",
-            Parts =
-            [
-                new GeminiConversationPart { Text = text },
-                new GeminiConversationPart
-                {
-                    Media = new GeminiMediaPart
-                    {
-                        MediaType = "image/png",
-                        Data      = new byte[bytes]
-                    }
-                }
-            ]
-        };
-
-    private static GeminiConversationMessage ModelText(string text) =>
-        new()
-        {
-            Role  = "model",
-            Parts = [new GeminiConversationPart { Text = text }]
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
 
     private sealed class StubHttpMessageHandler : HttpMessageHandler

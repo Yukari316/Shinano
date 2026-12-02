@@ -31,8 +31,8 @@ public sealed class GeminiConfig
     [Range(0, 3600, ErrorMessage = "冷却秒数必须在 0 到 3600 之间")]
     public int UserCooldownSeconds { get; set; } = 30;
 
-    /// <summary>Gemini REST API 根地址，可配置为官方地址或反代/中转地址。</summary>
-    [Display(Name = "API Base URL", Description = "Gemini REST API 根地址（不含 /v1beta），默认官方地址", Order = 6)]
+    /// <summary>Gemini API 根地址。</summary>
+    [Display(Name = "API Base URL", Description = "需兼容官方 Gemini Interactions API，默认官方地址", Order = 6)]
     [Required(ErrorMessage = "API Base URL 不能为空")]
     [StringLength(512, MinimumLength = 1, ErrorMessage = "API Base URL 长度无效")]
     public string BaseUrl { get; set; } = "https://generativelanguage.googleapis.com";
@@ -55,8 +55,8 @@ public sealed class GeminiConfig
     [Range(1, 20, ErrorMessage = "引用条数上限必须在 1 到 20 之间")]
     public int MaxSearchSources { get; set; } = 5;
 
-    /// <summary>单次 Gemini API 请求超时秒数。</summary>
-    [Display(Name = "请求超时（秒）", Description = "等待 Gemini 生成回复的最长秒数", Order = 11)]
-    [Range(10, 600, ErrorMessage = "请求超时必须在 10 到 600 秒之间")]
+    /// <summary>单次 Gemini 交互等待总超时秒数。</summary>
+    [Display(Name = "请求超时（秒）", Description = "等待 Gemini 后台交互完成的最长秒数", Order = 11)]
+    [Range(10, 1800, ErrorMessage = "请求超时必须在 10 到 1800 秒之间")]
     public int TimeoutSeconds { get; set; } = 120;
 }

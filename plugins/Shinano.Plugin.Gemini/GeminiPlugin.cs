@@ -15,7 +15,7 @@ public sealed class GeminiPlugin : IShinanoPlugin
     private const string PAGE_ENTRY        = "index.js";
     private const string SESSION_PURGE_JOB = "清理闲置对话上下文";
 
-    // 闲置判断在每次提问时即时进行，此任务只负责及时释放闲置会话占用的内存（含历史图片）。
+    // 闲置判断在每次提问时即时进行，此任务只负责及时释放闲置会话状态。
     private static readonly TimeSpan SessionPurgeInterval = TimeSpan.FromMinutes(5);
 
     private GeminiScopeStore?            _scope;
