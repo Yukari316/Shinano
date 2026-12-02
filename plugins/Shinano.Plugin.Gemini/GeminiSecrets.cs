@@ -6,6 +6,6 @@ namespace Shinano.Plugin.Gemini;
 public sealed class GeminiSecrets
 {
     /// <summary>Gemini API Key。</summary>
-    [Display(Name = "Gemini API Key", Description = "Google AI Studio 或兼容中转的 API Key；留空视为未配置", Order = 1)]
+    [Display(Name = "Gemini API Key", Description = "Google AI Studio 的 API Key；留空视为未配置", Order = 1)]
     public string ApiKey { get; set; } = string.Empty;
 }

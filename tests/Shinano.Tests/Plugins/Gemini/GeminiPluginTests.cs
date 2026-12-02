@@ -545,42 +545,50 @@ public sealed class GeminiPluginTests
         Assert.True(store.TryBeginTurn(groupA, user2, maxTurns: 2, ConversationTimeout, out GeminiTurnLease otherUser));
         store.AbortTurn(otherUser);
 
-        store.CommitTurn(turn1, "v1_turn_1");
+        store.CommitTurn(turn1, "v1_turn_1", turnTotalTokens: 1_200);
         Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
         Assert.Equal("v1_turn_1", store.GetLastInteractionId(groupA, user1));
+        Assert.Equal(1_200, store.GetCumulativeTotalTokens(groupA, user1));
 
-        // 普通失败不破坏已有引用与轮数
+        // 普通失败不破坏已有引用、轮数与累计 token
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease failed));
         Assert.Equal("v1_turn_1", failed.PreviousInteractionId);
+        Assert.Equal(1_200, failed.PreviousTotalTokens);
         store.AbortTurn(failed);
         Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
         Assert.Equal("v1_turn_1", store.GetLastInteractionId(groupA, user1));
+        Assert.Equal(1_200, store.GetCumulativeTotalTokens(groupA, user1));
 
-        // 上游上下文失效（404）清除本地引用并重置轮数
+        // 上游上下文失效（404）清除本地引用并重置轮数与累计 token
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease expired));
         store.AbortTurn(expired, invalidateContext: true);
         Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
         Assert.Null(store.GetLastInteractionId(groupA, user1));
+        Assert.Equal(0, store.GetCumulativeTotalTokens(groupA, user1));
 
-        // 重新走完 2 轮上限后会话随即释放
+        // 重新走完 2 轮上限：第 2 轮继承第 1 轮累计 token，提交达上限后会话随即释放
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh1));
         Assert.Equal(1, fresh1.TurnNumber);
         Assert.Null(fresh1.PreviousInteractionId);
-        store.CommitTurn(fresh1, "v1_fresh_1");
+        Assert.Equal(0, fresh1.PreviousTotalTokens);
+        store.CommitTurn(fresh1, "v1_fresh_1", turnTotalTokens: 3_500);
 
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh2));
         Assert.Equal(2, fresh2.TurnNumber);
         Assert.Equal("v1_fresh_1", fresh2.PreviousInteractionId);
-        store.CommitTurn(fresh2, "v1_fresh_2");
+        Assert.Equal(3_500, fresh2.PreviousTotalTokens);
+        store.CommitTurn(fresh2, "v1_fresh_2", turnTotalTokens: 4_500);
         Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
         Assert.Null(store.GetLastInteractionId(groupA, user1));
+        Assert.Equal(0, store.GetCumulativeTotalTokens(groupA, user1));
 
-        // 执行中途收到 #新对话 清空时，完成提交不会把旧上下文回写进来
+        // 执行中途收到 #新对话 清空时，完成提交不会把旧上下文与累计 token 回写进来
         Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 4, ConversationTimeout, out GeminiTurnLease inFlight));
         store.Clear(groupA, user1);
-        store.CommitTurn(inFlight, "v1_stale_after_clear");
+        store.CommitTurn(inFlight, "v1_stale_after_clear", turnTotalTokens: 999);
         Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
         Assert.Null(store.GetLastInteractionId(groupA, user1));
+        Assert.Equal(0, store.GetCumulativeTotalTokens(groupA, user1));
     }
 
     [Fact]
@@ -592,25 +600,28 @@ public sealed class GeminiPluginTests
         UserId user = 20003;
 
         Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn1));
-        store.CommitTurn(turn1, "v1_idle_1");
+        store.CommitTurn(turn1, "v1_idle_1", turnTotalTokens: 2_000);
 
-        // 闲置 29 分钟后继续提问仍带引用，成功回复后重新计时
+        // 闲置 29 分钟后继续提问仍带引用与累计 token，成功回复后累加并重新计时
         time.Advance(TimeSpan.FromMinutes(29));
         Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn2));
         Assert.Equal(2, turn2.TurnNumber);
         Assert.Equal("v1_idle_1", turn2.PreviousInteractionId);
-        store.CommitTurn(turn2, "v1_idle_2");
+        Assert.Equal(2_000, turn2.PreviousTotalTokens);
+        store.CommitTurn(turn2, "v1_idle_2", turnTotalTokens: 3_000);
+        Assert.Equal(5_000, store.GetCumulativeTotalTokens(group, user));
 
         time.Advance(TimeSpan.FromMinutes(29));
         Assert.Equal(0, store.PurgeExpired(ConversationTimeout));
         Assert.Equal(2, store.GetCompletedTurns(group, user));
 
-        // 自上一次回复起闲置满 30 分钟：下一次提问重置上下文，后台清理也会释放该会话
+        // 自上一次回复起闲置满 30 分钟：下一次提问重置上下文与累计 token，后台清理也会释放该会话
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease expired));
         Assert.True(expired.ResetPrevious);
         Assert.Equal(1, expired.TurnNumber);
         Assert.Null(expired.PreviousInteractionId);
+        Assert.Equal(0, expired.PreviousTotalTokens);
         // 生成中的会话不被后台清理
         Assert.Equal(0, store.PurgeExpired(ConversationTimeout));
         store.AbortTurn(expired);
@@ -702,6 +713,21 @@ public sealed class GeminiPluginTests
         Assert.Equal("gemini-4-hydrogen · medium", GeminiReplyFormatter.BuildFooterLeft("gemini-4-hydrogen", "medium"));
         Assert.Equal("gemini-2.5-pro", GeminiReplyFormatter.BuildFooterLeft("gemini-2.5-pro", "default"));
         Assert.Equal("[1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2));
+        Assert.Equal("[500 tokens] [1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2, tokensPerSecond: 0, conversationTotalTokens: 500));
+        Assert.Equal("[143.5 t/s|1K tokens] [1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2, tokensPerSecond: 143.52, conversationTotalTokens: 1_000));
+        Assert.Equal("[143.5 t/s|55.5K tokens] [1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2, tokensPerSecond: 143.5, conversationTotalTokens: 55_544));
+        Assert.Equal("[99.9 t/s|999.9K tokens] [1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2, tokensPerSecond: 99.9, conversationTotalTokens: 999_949));
+        Assert.Equal("[120.0 t/s|1M tokens] [1/2]", GeminiReplyFormatter.BuildFooterRight(1, 2, tokensPerSecond: 120.0, conversationTotalTokens: 999_950));
+        Assert.Equal("[88.4 t/s|1.3M tokens] [2/8]", GeminiReplyFormatter.BuildFooterRight(2, 8, tokensPerSecond: 88.4, conversationTotalTokens: 1_250_000));
+        Assert.Equal(
+            1_500,
+            GeminiReplyFormatter.ResolveTurnTotalTokens(
+                new GeminiUsageMetadata
+                {
+                    PromptTokens     = 1_000,
+                    CandidatesTokens = 300,
+                    ThoughtsTokens   = 200
+                }));
     }
 
     private static HttpResponseMessage JsonResponse(HttpStatusCode statusCode, string json) =>

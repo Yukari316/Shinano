@@ -4,7 +4,7 @@ namespace Shinano.Plugin.Gemini.Chat;
 
 /// <summary>
 /// 纯内存的 Gemini 对话会话状态存储：群聊按「群 + 发言者」独立，好友私聊按发言者独立。
-/// 多轮上下文保存在 Google 服务端，此处仅保存上一轮成功回复的 <c>interaction_id</c>、已完成轮数、最后回复时间与并发锁；
+/// 多轮上下文保存在 Google 服务端，此处仅保存上一轮成功回复的 <c>interaction_id</c>、已完成轮数、当前对话累计 token 消耗、最后回复时间与并发锁；
 /// 达到轮数上限、闲置超时、清空或进程重启均丢弃本地引用并开启新对话。线程安全。
 /// </summary>
 public sealed class GeminiConversationStore
@@ -18,7 +18,7 @@ public sealed class GeminiConversationStore
 
     /// <summary>
     /// 尝试开始一轮对话：若该发言者在当前会话已有生成中的请求则返回 false；
-    /// 否则返回用于本次 Interactions API 请求的上一轮 <c>interaction_id</c> 与本轮序号（超轮或闲置超时时从第 1 轮开始，提交前不破坏旧状态）。
+    /// 否则返回用于本次 Interactions API 请求的上一轮 <c>interaction_id</c>、累计 token 与本轮序号（超轮或闲置超时时从第 1 轮开始，提交前不破坏旧状态）。
     /// </summary>
     public bool TryBeginTurn(GroupId groupId, UserId userId, int maxTurns, TimeSpan idleTimeout, out GeminiTurnLease lease)
     {
@@ -53,6 +53,7 @@ public sealed class GeminiConversationStore
                 TurnNumber            = willReset ? 1 : session.CompletedTurns + 1,
                 TurnLimit             = effectiveLimit,
                 PreviousInteractionId = willReset ? null : session.LastInteractionId,
+                PreviousTotalTokens   = willReset ? 0 : session.CumulativeTotalTokens,
                 SessionVersion        = session.Version
             };
             return true;
@@ -60,12 +61,13 @@ public sealed class GeminiConversationStore
     }
 
     /// <summary>
-    /// 提交一轮成功完成的对话，更新最新 <c>interaction_id</c> 与闲置计时；
+    /// 提交一轮成功完成的对话，更新最新 <c>interaction_id</c>、累计 token 消耗与闲置计时；
     /// 若本轮执行期间会话被清空，则仅释放并发锁不回写已失效的上下文；达到轮数上限时直接释放会话。
     /// </summary>
-    public void CommitTurn(GeminiTurnLease lease, string interactionId)
+    public void CommitTurn(GeminiTurnLease lease, string interactionId, long turnTotalTokens = 0)
     {
         (GroupId GroupId, UserId UserId) key = (lease.GroupId, lease.UserId);
+        long addedTokens = Math.Max(0, turnTotalTokens);
         DateTimeOffset now = _time.GetUtcNow();
         lock (_sync)
         {
@@ -82,9 +84,11 @@ public sealed class GeminiConversationStore
             {
                 session.LastInteractionId = null;
                 session.CompletedTurns = 0;
+                session.CumulativeTotalTokens = 0;
             }
 
             session.CompletedTurns++;
+            session.CumulativeTotalTokens += addedTokens;
             if (session.CompletedTurns >= lease.TurnLimit)
             {
                 _sessions.Remove(key);
@@ -98,7 +102,7 @@ public sealed class GeminiConversationStore
     }
 
     /// <summary>
-    /// 取消一轮未成功的对话，释放并发锁；<paramref name="invalidateContext" /> 为 true 时同时清除本地已失效的上游引用。
+    /// 取消一轮未成功的对话，释放并发锁；<paramref name="invalidateContext" /> 为 true 时同时清除本地已失效的上游引用与累计消耗。
     /// </summary>
     public void AbortTurn(GeminiTurnLease lease, bool invalidateContext = false)
     {
@@ -112,6 +116,7 @@ public sealed class GeminiConversationStore
             {
                 session.LastInteractionId = null;
                 session.CompletedTurns = 0;
+                session.CumulativeTotalTokens = 0;
                 session.Version++;
                 _sessions.Remove(key);
                 return;
@@ -130,6 +135,7 @@ public sealed class GeminiConversationStore
             if (!_sessions.TryGetValue(key, out Session? session)) return;
             session.LastInteractionId = null;
             session.CompletedTurns = 0;
+            session.CumulativeTotalTokens = 0;
             session.Version++;
             if (!session.InFlight) _sessions.Remove(key);
         }
@@ -170,16 +176,26 @@ public sealed class GeminiConversationStore
         }
     }
 
+    /// <summary>查询当前会话累计消耗的总 token 数（供测试核对）。</summary>
+    internal long GetCumulativeTotalTokens(GroupId groupId, UserId userId)
+    {
+        lock (_sync)
+        {
+            return _sessions.TryGetValue((groupId, userId), out Session? session) ? session.CumulativeTotalTokens : 0;
+        }
+    }
+
     private static bool IsExpired(Session session, DateTimeOffset now, TimeSpan idleTimeout) =>
         session.CompletedTurns > 0 && now - session.LastReplyAt >= idleTimeout;
 
     private sealed class Session
     {
-        public string?        LastInteractionId { get; set; }
-        public int            CompletedTurns    { get; set; }
-        public DateTimeOffset LastReplyAt       { get; set; }
-        public bool           InFlight          { get; set; }
-        public long           Version           { get; set; }
+        public string?        LastInteractionId     { get; set; }
+        public int            CompletedTurns        { get; set; }
+        public long           CumulativeTotalTokens { get; set; }
+        public DateTimeOffset LastReplyAt           { get; set; }
+        public bool           InFlight              { get; set; }
+        public long           Version               { get; set; }
     }
 }
 
@@ -203,6 +219,9 @@ public readonly struct GeminiTurnLease
 
     /// <summary>续聊时传给上游的上一轮交互 ID；新对话第 1 轮为 null。</summary>
     public string? PreviousInteractionId { get; init; }
+
+    /// <summary>本次对话在当前轮之前已累计消耗的总 token 数；新对话第 1 轮为 0。</summary>
+    public long PreviousTotalTokens { get; init; }
 
     /// <summary>占位时的会话版本号，用于防止执行中途清空会话后回写旧上下文。</summary>
     public long SessionVersion { get; init; }

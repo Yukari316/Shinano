@@ -294,11 +294,14 @@ public sealed class GeminiMessageHandler
         }
 
         await _usage.RecordAsync(model, succeeded: true, response.Usage, costUsd);
-        _conversations.CommitTurn(lease, response.InteractionId);
+        long turnTotalTokens = GeminiReplyFormatter.ResolveTurnTotalTokens(response.Usage);
+        long conversationTotalTokens = lease.PreviousTotalTokens + turnTotalTokens;
+        _conversations.CommitTurn(lease, response.InteractionId, turnTotalTokens);
 
         string markdown = GeminiReplyFormatter.BuildMarkdown(response, config.IncludeThoughts, config.EnableGoogleSearch);
         string footerLeft = GeminiReplyFormatter.BuildFooterLeft(model, effort);
-        string footerRight = GeminiReplyFormatter.BuildFooterRight(lease.TurnNumber, lease.TurnLimit);
+        double speed = response.Usage?.TokensPerSecond(response.Elapsed) ?? 0;
+        string footerRight = GeminiReplyFormatter.BuildFooterRight(lease.TurnNumber, lease.TurnLimit, speed, conversationTotalTokens);
         try
         {
             await ReplyCardOrFallbackAsync(e, markdown, footerLeft, footerRight);
