@@ -26,12 +26,12 @@ internal static class LatexMathRenderer
     private static readonly Lazy<Typeface?> CjkTypeface = new(LoadCjkTypeface);
 
     /// <summary>
-    /// 将 Markdown 中的 <c>\[...\]</c> 与 <c>\(...\)</c> 转为 Markdig 数学扩展识别的 <c>$$...$$</c> 与 <c>$...$</c>，
-    /// 完整跳过围栏代码块与行内代码段。
+    /// 将跨行块级 <c>\[ ... \]</c>（含缩进与引用块内的 <c>&gt; \[</c>）转为 Markdig 数学块扩展识别的 <c>$$ ... $$</c>，
+    /// 完整跳过围栏代码块；行内 <c>\(...\)</c> 与单行 <c>\[...\]</c> 留给 <see cref="DocumentMarkdownPipeline" /> 直接解析。
     /// </summary>
     public static string NormalizeDelimiters(string markdown)
     {
-        if (!markdown.Contains(@"\(", StringComparison.Ordinal) && !markdown.Contains(@"\[", StringComparison.Ordinal))
+        if (!markdown.Contains(@"\[", StringComparison.Ordinal))
             return markdown;
 
         string normalized = markdown.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
@@ -39,19 +39,29 @@ internal static class LatexMathRenderer
         string[] lines = normalized.Split('\n');
         char fenceChar = '\0';
         int fenceLength = 0;
+        int fenceQuoteDepth = 0;
 
         for (int lineIndex = 0; lineIndex < lines.Length; lineIndex++)
         {
             if (lineIndex > 0) output.Append('\n');
             string line = lines[lineIndex];
-            string trimmed = line.TrimStart();
+            (string prefix, string rest) = SplitBlockPrefix(line);
+            int quoteDepth = CountQuoteMarkers(prefix);
+
+            if (fenceChar != '\0' && quoteDepth < fenceQuoteDepth)
+            {
+                fenceChar = '\0';
+                fenceLength = 0;
+                fenceQuoteDepth = 0;
+            }
 
             if (fenceChar == '\0')
             {
-                if (TryOpenFence(trimmed, out char ch, out int len))
+                if (TryOpenFence(rest, out char ch, out int len))
                 {
                     fenceChar = ch;
                     fenceLength = len;
+                    fenceQuoteDepth = quoteDepth;
                     output.Append(line);
                     continue;
                 }
@@ -59,16 +69,20 @@ internal static class LatexMathRenderer
             else
             {
                 output.Append(line);
-                if (IsCloseFence(trimmed, fenceChar, fenceLength))
+                if (quoteDepth == fenceQuoteDepth && IsCloseFence(rest, fenceChar, fenceLength))
                 {
                     fenceChar = '\0';
                     fenceLength = 0;
+                    fenceQuoteDepth = 0;
                 }
 
                 continue;
             }
 
-            output.Append(NormalizeLineOrBlock(lines, ref lineIndex));
+            if (rest == @"\[")
+                output.Append(NormalizeDisplayBlock(lines, ref lineIndex, prefix));
+            else
+                output.Append(line);
         }
 
         return output.ToString();
@@ -165,72 +179,50 @@ internal static class LatexMathRenderer
         }
     }
 
-    private static string NormalizeLineOrBlock(string[] lines, ref int lineIndex)
+    private static string NormalizeDisplayBlock(string[] lines, ref int lineIndex, string openPrefix)
     {
-        string line = lines[lineIndex];
-        // 处理跨行 \[ ... \] 块级公式。
-        if (line.Trim() == @"\[")
+        int quoteDepth = CountQuoteMarkers(openPrefix);
+        int scan = lineIndex + 1;
+        while (scan < lines.Length)
         {
-            StringBuilder block = new();
-            block.Append("$$\n");
-            int scan = lineIndex + 1;
-            while (scan < lines.Length)
-            {
-                if (lines[scan].Trim() == @"\]")
-                {
-                    block.Append("$$");
-                    lineIndex = scan;
-                    return block.ToString();
-                }
+            (string scanPrefix, string scanRest) = SplitBlockPrefix(lines[scan]);
+            int scanDepth = CountQuoteMarkers(scanPrefix);
+            if (scanDepth < quoteDepth) break;
 
-                block.Append(lines[scan]).Append('\n');
-                scan++;
+            if (scanDepth == quoteDepth && scanRest == @"\]")
+            {
+                StringBuilder block = new();
+                block.Append(openPrefix).Append("$$\n");
+                for (int inner = lineIndex + 1; inner < scan; inner++)
+                    block.Append(lines[inner]).Append('\n');
+                block.Append(scanPrefix).Append("$$");
+                lineIndex = scan;
+                return block.ToString();
             }
 
-            // 未闭合时保持原样。
-            return line;
+            scan++;
         }
 
-        // 处理单行内的 \[...\] 与 \(...\)，跳过反引号行内代码。
-        StringBuilder result = new(line.Length + 8);
+        // 未闭合时保持原样。
+        return lines[lineIndex];
+    }
+
+    private static (string Prefix, string Content) SplitBlockPrefix(string line)
+    {
         int index = 0;
-        while (index < line.Length)
+        while (index < line.Length && line[index] is ' ' or '\t' or '>') index++;
+        return (line[..index], line[index..].Trim());
+    }
+
+    private static int CountQuoteMarkers(string prefix)
+    {
+        int count = 0;
+        foreach (char ch in prefix)
         {
-            if (line[index] == '`')
-            {
-                int ticks = CountChar(line, index, '`');
-                int close = FindClosingBackticks(line, index + ticks, ticks);
-                if (close >= 0)
-                {
-                    result.Append(line, index, close + ticks - index);
-                    index = close + ticks;
-                    continue;
-                }
-            }
-
-            if (index + 1 < line.Length && line[index] == '\\' && line[index + 1] is '(' or '[')
-            {
-                bool isDisplay = line[index + 1] == '[';
-                string closeToken = isDisplay ? @"\]" : @"\)";
-                int close = FindUnescaped(line, index + 2, closeToken);
-                if (close >= 0)
-                {
-                    string inner = line[(index + 2)..close].Trim();
-                    if (inner.Length > 0)
-                    {
-                        string delimiter = isDisplay ? "$$" : "$";
-                        result.Append(delimiter).Append(inner).Append(delimiter);
-                        index = close + 2;
-                        continue;
-                    }
-                }
-            }
-
-            result.Append(line[index]);
-            index++;
+            if (ch == '>') count++;
         }
 
-        return result.ToString();
+        return count;
     }
 
     private static bool TryOpenFence(string trimmed, out char fenceChar, out int length)
@@ -257,41 +249,6 @@ internal static class LatexMathRenderer
         int count = 0;
         while (start + count < text.Length && text[start + count] == target) count++;
         return count;
-    }
-
-    private static int FindClosingBackticks(string text, int start, int count)
-    {
-        int index = start;
-        while (index < text.Length)
-        {
-            if (text[index] == '`')
-            {
-                int found = CountChar(text, index, '`');
-                if (found == count) return index;
-                index += found;
-                continue;
-            }
-
-            index++;
-        }
-
-        return -1;
-    }
-
-    private static int FindUnescaped(string text, int start, string token)
-    {
-        int index = start;
-        while (index <= text.Length - token.Length)
-        {
-            int pos = text.IndexOf(token, index, StringComparison.Ordinal);
-            if (pos < 0) return -1;
-            int backslashes = 0;
-            for (int cursor = pos - 1; cursor >= start && text[cursor] == '\\'; cursor--) backslashes++;
-            if (backslashes % 2 == 0) return pos;
-            index = pos + token.Length;
-        }
-
-        return -1;
     }
 
     private sealed class SkiaMathPainter : MathPainter<SKCanvas, SKColor>

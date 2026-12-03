@@ -1,6 +1,4 @@
 using System.Globalization;
-using Markdig;
-using Markdig.Extensions.EmphasisExtras;
 using Markdig.Extensions.Mathematics;
 using Markdig.Extensions.Tables;
 using Markdig.Extensions.TaskLists;
@@ -74,14 +72,6 @@ internal sealed class DocumentRenderer
     private const float  CAPTION_GAP      = 6;
     private const string PLACEHOLDER      = "图 {0}";
 
-    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
-                                                        .UsePipeTables()
-                                                        .UseEmphasisExtras(EmphasisExtraOptions.Strikethrough)
-                                                        .UseTaskLists()
-                                                        .UseMathematics()
-                                                        .DisableHtml()
-                                                        .Build();
-
     private readonly DocumentCard                   _card;
     private readonly List<byte[]>                   _attachments;
     private readonly float                          _scale;
@@ -110,8 +100,7 @@ internal sealed class DocumentRenderer
     {
         try
         {
-            string normalized = LatexMathRenderer.NormalizeDelimiters(_card.Markdown);
-            MarkdownDocument document = Markdown.Parse(normalized, Pipeline);
+            MarkdownDocument document = DocumentMarkdownPipeline.Parse(_card.Markdown);
             canvas.Fill(new SKRect(0, 0, CardCanvas.WIDTH, TOP_BAR), CardPalette.Ink);
             canvas.Edge(TOP_BAR);
             float bottom = canvas.Panel(TOP_BAR, panel => Blocks(panel, document, ContentLeft, ContentRight, 0, 0), PANEL_PADDING_Y, PANEL_GAP);
@@ -684,9 +673,33 @@ internal sealed class DocumentRenderer
             _                            => SpanStyle.Emphasis
         };
 
-    // 软换行在英文之间相当于空格；汉字之间不加空格。
+    // 软换行在英文等 ASCII 字符之后相当于空格（穿透行内样式与行内代码节点）；汉字之间不加空格。
     private static string SoftBreak(Inline inline) =>
-        inline.PreviousSibling is LiteralInline { Content.Length: > 0 } previous && char.IsAscii(previous.Content.ToString()[^1]) ? " " : string.Empty;
+        LastChar(inline.PreviousSibling) is { } ch && char.IsAscii(ch) ? " " : string.Empty;
+
+    private static char? LastChar(Inline? inline)
+    {
+        switch (inline)
+        {
+            case LiteralInline { Content.Length: > 0 } literal:
+                return literal.Content.AsSpan()[^1];
+            case CodeInline { Content.Length: > 0 } code:
+                return code.Content[^1];
+            case AutolinkInline { Url.Length: > 0 } autolink:
+                return autolink.Url[^1];
+            case HtmlEntityInline { Transcoded.Length: > 0 } entity:
+                return entity.Transcoded.AsSpan()[^1];
+            case ContainerInline container:
+                for (Inline? child = container.LastChild; child is not null; child = child.PreviousSibling)
+                {
+                    if (LastChar(child) is { } ch) return ch;
+                }
+
+                return null;
+            default:
+                return null;
+        }
+    }
 
     private static string PlainText(ContainerInline inline) =>
         string.Concat(inline.Descendants<LiteralInline>().Select(literal => literal.Content.ToString()));

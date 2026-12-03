@@ -1,3 +1,6 @@
+using Markdig.Extensions.Mathematics;
+using Markdig.Syntax;
+using Markdig.Syntax.Inlines;
 using Shinano.Framework.Rendering;
 using Shinano.Host.Bot;
 using Shinano.Host.Rendering;
@@ -178,11 +181,10 @@ public sealed class CardRendererTests
     public void RenderDocument_RendersLatexFormulasAndFallsBackOnInvalidLatex()
     {
         string normalized = LatexMathRenderer.NormalizeDelimiters(
-            "行内 \\(a^2 + b^2 = c^2\\) 与代码 `\\(skip\\)`\n\n```\n\\[skip\\]\n```\n\n\\[\n\\frac{1}{2}\n\\]");
-        Assert.Contains("$a^2 + b^2 = c^2$", normalized);
-        Assert.Contains("`\\(skip\\)`", normalized);
-        Assert.Contains("\\[skip\\]", normalized);
+            "代码块跳过\n\n```\n\\[\nskip\n\\]\n```\n\n\\[\n\\frac{1}{2}\n\\]\n\n> \\[\n> x^2\n> \\]");
+        Assert.Contains("```\n\\[\nskip\n\\]\n```", normalized);
         Assert.Contains("$$\n\\frac{1}{2}\n$$", normalized);
+        Assert.Contains("> $$\n> x^2\n> $$", normalized);
 
         using RenderedMathFormula? valid = LatexMathRenderer.TryRender(@"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}", 18, CardPalette.Ink, displayStyle: true);
         Assert.NotNull(valid);
@@ -198,6 +200,215 @@ public sealed class CardRendererTests
         using SKBitmap bitmap = Decode(rendered.Image);
         Assert.Equal(TestRendering.WIDTH, bitmap.Width);
         Assert.True(bitmap.Height > 900);
+    }
+
+    [Fact]
+    public void DocumentMarkdownPipeline_ParsesCjkAndMixedEmphasisWithoutShifting()
+    {
+        // 原缺陷复现：中文标点与一行多处 ** 不再退化为字面量或错位加粗中间正文。
+        AssertEmphasis(
+            "这是一张仿照微信语音通话界面的**《英雄联盟》玩家恶搞梗图（P图）**，里面的很多细节都藏着笑点：",
+            expectedStrong: ["《英雄联盟》玩家恶搞梗图（P图）"]);
+        AssertEmphasis(
+            "头像和昵称**“魂锁典狱长”**出自游戏《英雄联盟》（LoL）里的英雄**锤石**。",
+            expectedStrong: ["“魂锁典狱长”", "锤石"]);
+        AssertEmphasis(
+            "同时，在游戏圈黑话里，**“坐牢”**指的是打一局大逆风",
+            expectedStrong: ["“坐牢”"]);
+        AssertEmphasis(
+            "意思是**“没有拒绝的选项，必须接听上线开黑（坐牢）”**。",
+            expectedStrong: ["“没有拒绝的选项，必须接听上线开黑（坐牢）”"]);
+
+        // 双定界符 **、__、~~ 在中英/数字+标点、代码、链接、公式混排下均正常开合。
+        AssertEmphasis("LoL**“魂锁典狱长”**和**锤石**", expectedStrong: ["“魂锁典狱长”", "锤石"]);
+        AssertEmphasis("2026**“坐牢”**和**锤石**", expectedStrong: ["“坐牢”", "锤石"]);
+        AssertEmphasis("中文**“A”**English和**B**", expectedStrong: ["“A”", "B"]);
+        AssertEmphasis("中文**C++**English和**B**", expectedStrong: ["C++", "B"]);
+        AssertEmphasis("中文**100%**English和**B**", expectedStrong: ["100%", "B"]);
+        AssertEmphasis("中文**`code`**A和**C**", expectedStrong: ["code", "C"]);
+        AssertEmphasis("中文**[链接](https://example.com)**A和**C**", expectedStrong: ["链接", "C"]);
+        AssertEmphasis("A**(B)**中文和**C**", expectedStrong: ["(B)", "C"]);
+        AssertEmphasis("中文__粗体__中文与LoL__“魂锁典狱长”__和__锤石__", expectedStrong: ["粗体", "“魂锁典狱长”", "锤石"]);
+        AssertEmphasis("中文~~“A”~~和~~“B”~~与LoL~~“坐牢”~~", expectedStrike: ["“A”", "“B”", "“坐牢”"]);
+        AssertEmphasis("中文**“A”**与~~“B”~~和*“C”*。", expectedStrong: ["“A”"], expectedEmphasis: ["“C”"], expectedStrike: ["“B”"]);
+        AssertEmphasis("中文***“粗斜体”***与___“双粗斜体”___中文", expectedStrong: ["“粗斜体”", "“双粗斜体”"], expectedEmphasis: ["“粗斜体”", "“双粗斜体”"]);
+
+        // 内侧紧贴空白保持不触发强调。
+        AssertEmphasis("中文** 空格加粗 **中文");
+        AssertEmphasis("中文**\u3000全角空格内\u3000**中文");
+        AssertEmphasis("中文__ 空格 __中文");
+    }
+
+    [Fact]
+    public void DocumentMarkdownPipeline_ProtectsSingleDelimiterEdgeCases()
+    {
+        // 单 * 支持中文与混排标点，同时屏蔽纯 ASCII 乘号写法。
+        AssertEmphasis("*公式*：A*B", expectedEmphasis: ["公式"]);
+        AssertEmphasis("\"*公式*：A*B\"", expectedEmphasis: ["公式"]);
+        AssertEmphasis("比如*“公式”*：A*B", expectedEmphasis: ["“公式”"]);
+        AssertEmphasis("A*B和*公式*", expectedEmphasis: ["公式"]);
+        AssertEmphasis("LoL*“坐牢”*和*锤石*", expectedEmphasis: ["“坐牢”", "锤石"]);
+        AssertEmphasis("中文*English*中文与中文*(说明)*中文", expectedEmphasis: ["English", "(说明)"]);
+        AssertEmphasis("A*B*C 与 2*3*4 与 2*(a+b)*3 与 x*(y+1)*z 与 foo*bar*baz");
+        AssertEmphasis("**2*3*4=24**", expectedStrong: ["2*3*4=24"]);
+
+        // 单 _ 维持词内禁用，仅外侧为空白或标点时触发；单 ~ 不触发删除线；转义字符原样保留。
+        AssertEmphasis("foo_bar_baz 与 测试_v1_正式.png 与 中文_斜体_中文 与 中文_“引用”_中文");
+        AssertEmphasis("中文 _强调_ 中文 与 中文 _“引用”_ 中文", expectedEmphasis: ["强调", "“引用”"]);
+        AssertEmphasis("范围 10~20，大约~5分钟~");
+        AssertEmphasis(@"中文\*\*不是粗体\*\*与\*不是斜体\*");
+    }
+
+    [Fact]
+    public void DocumentMarkdownPipeline_ParsesCjkMathAndProtectsCurrencyAndVariables()
+    {
+        // 单 $ 允许外侧紧贴中文与标点，且支持公式内转义 \$ 与含中文的合法公式。
+        AssertMath("当$x>0$时", expectedInline: ["x>0"]);
+        AssertMath("设$x=1$，则$y=2$。", expectedInline: ["x=1", "y=2"]);
+        AssertMath("$a+b$和$c+d$与中文**$E=mc^2$**中文", expectedInline: ["a+b", "c+d", "E=mc^2"]);
+        AssertMath(@"金额$\text{\$5}+1$元与$\text{中文}$与$速度 = 路程 / 时间$", expectedInline: [@"\text{\$5}+1", @"\text{中文}", "速度 = 路程 / 时间"]);
+
+        // 货币、变量与标识符不误判，且不吞掉同行后续合法公式。
+        AssertMath("价格$5和$10，售价 $5，原价 $10，花费5$和10$");
+        AssertMath("售价 $5，运费 10$ 左右；价格是$5，另送$优惠券");
+        AssertMath("变量$a和$b，还有foo$bar$baz与$$$");
+        AssertMath("价格$5和$10，公式$x$", expectedInline: ["x"]);
+        AssertMath(@"价格$5，公式$\alpha$", expectedInline: [@"\alpha"]);
+        AssertMath("变量$a和$b，满足$a+b=1$", expectedInline: ["a+b=1"]);
+
+        // 双 $$ 与无歧义 \(...\)、\[...\] 完全放宽外侧限制，同时跳过行内代码、代码块与转义。
+        AssertMath("中文$$x^2$$中文与a$$y^2$$b", expectedDisplayInline: ["x^2", "y^2"]);
+        AssertMath(@"当\(x>0\)时与a\(y>0\)b", expectedInline: ["x>0", "y>0"]);
+        AssertMath(@"中文\[x^2\]中文与a\[y^2\]b", expectedDisplayInline: ["x^2", "y^2"]);
+        AssertMath(@"跳过 `\(skip\)`、`\[skip\]`、`$skip$`、\$x\$ 与 \\(skip\\)");
+
+        MarkdownDocument quotedMath = DocumentMarkdownPipeline.Parse("> \\[\n> \\frac{1}{2}\n> \\]");
+        QuoteBlock quote = Assert.Single(quotedMath.Descendants<QuoteBlock>());
+        MathBlock block = Assert.Single(quote.Descendants<MathBlock>());
+        Assert.Equal(@"\frac{1}{2}", block.Lines.ToString().Trim());
+    }
+
+    [Fact]
+    public void RichTextBlock_KeepsClosingPunctuationAttachedAcrossSpans()
+    {
+        float widthOfThreeBoldChars = TestRendering.Fonts.Painter.Measure("甲乙丙", TestRendering.Fonts.Bold, 17);
+        float maxWidth = widthOfThreeBoldChars + 0.5f;
+        RichTextStyle style = new()
+        {
+            Typeface       = TestRendering.Fonts.Regular,
+            StrongTypeface = TestRendering.Fonts.Bold,
+            Size           = 17,
+            Leading        = 1.75f,
+            Color          = CardPalette.Ink
+        };
+
+        RichTextBlock? laidOut = null;
+        (SKPicture picture, _) = CardCanvas.Record(
+            TestRendering.Fonts,
+            canvas =>
+            {
+                laidOut = RichTextBlock.Layout(
+                    canvas,
+                    [
+                        new RichSpan
+                        {
+                            Text  = "甲乙丙",
+                            Style = SpanStyle.Strong
+                        },
+                        new RichSpan
+                        {
+                            Text  = "。",
+                            Style = SpanStyle.None
+                        }
+                    ],
+                    style,
+                    maxWidth);
+                return laidOut.Height;
+            });
+        picture.Dispose();
+
+        Assert.NotNull(laidOut);
+        Assert.Equal(laidOut.LineHeight * 2, laidOut.Height, 0.1f);
+        // 句号与“丙”绑定一起换到第二行，因此第一行只剩“甲乙”，整体最大行宽必然小于“甲乙丙”三字宽度。
+        Assert.True(laidOut.Width < widthOfThreeBoldChars - 1f);
+    }
+
+    [Fact]
+    public void RenderDocument_SoftBreakAfterInlineMarkupPreservesAsciiSpace()
+    {
+        // 行内样式后的软换行应对齐英文空格行为，而不是把两词粘成 helloworld。
+        Assert.Equal(RenderMarkdown("**hello** world"), RenderMarkdown("**hello**\nworld"));
+        Assert.Equal(RenderMarkdown("`foo` bar"), RenderMarkdown("`foo`\nbar"));
+        Assert.Equal(RenderMarkdown("**中文**测试"), RenderMarkdown("**中文**\n测试"));
+    }
+
+    private static void AssertEmphasis(
+        string    markdown,
+        string[]? expectedStrong   = null,
+        string[]? expectedEmphasis = null,
+        string[]? expectedStrike   = null)
+    {
+        MarkdownDocument document = DocumentMarkdownPipeline.Parse(markdown);
+        List<string> strong = [];
+        List<string> emphasis = [];
+        List<string> strike = [];
+
+        foreach (EmphasisInline node in document.Descendants<EmphasisInline>())
+        {
+            string text = ExtractInlineText(node);
+            if (node.DelimiterChar == '~') strike.Add(text);
+            else if (node.DelimiterCount >= 2) strong.Add(text);
+            else emphasis.Add(text);
+        }
+
+        Assert.Equal(expectedStrong ?? [], strong);
+        Assert.Equal(expectedEmphasis ?? [], emphasis);
+        Assert.Equal(expectedStrike ?? [], strike);
+    }
+
+    private static void AssertMath(
+        string    markdown,
+        string[]? expectedInline        = null,
+        string[]? expectedDisplayInline = null)
+    {
+        MarkdownDocument document = DocumentMarkdownPipeline.Parse(markdown);
+        List<string> inline = [];
+        List<string> displayInline = [];
+
+        foreach (MathInline node in document.Descendants<MathInline>())
+        {
+            string latex = node.Content.ToString();
+            if (node.DelimiterCount >= 2) displayInline.Add(latex);
+            else inline.Add(latex);
+        }
+
+        Assert.Equal(expectedInline ?? [], inline);
+        Assert.Equal(expectedDisplayInline ?? [], displayInline);
+    }
+
+    private static string ExtractInlineText(ContainerInline container)
+    {
+        List<string> parts = [];
+        foreach (Inline child in container)
+        {
+            switch (child)
+            {
+                case LiteralInline literal:
+                    parts.Add(literal.Content.ToString());
+                    break;
+                case CodeInline code:
+                    parts.Add(code.Content);
+                    break;
+                case MathInline math:
+                    parts.Add(math.Content.ToString());
+                    break;
+                case ContainerInline nested:
+                    parts.Add(ExtractInlineText(nested));
+                    break;
+            }
+        }
+
+        return string.Concat(parts);
     }
 
     [Fact]

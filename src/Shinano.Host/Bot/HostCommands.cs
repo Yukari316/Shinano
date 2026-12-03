@@ -26,13 +26,22 @@ public sealed class HostCommands
     private const string DEFAULT_MARKDOWN_SAMPLE = """
         # Markdown 渲染测试
 
-        本卡片用于验证宿主的 **粗体**、*高亮强调*、~~删除线~~、`行内代码` 与 [文档链接](https://example.com) 排版效果。
+        本卡片用于综合验证宿主的 **粗体**、__双下划线粗体__、*高亮强调*、~~删除线~~、***粗体加高亮***、`行内代码` 与 [文档链接](https://example.com) 排版效果，同时验证禁用 HTML 时 <b>原样标签</b> 不会被吞掉。
+
+        ## 中文与混排定界符边界
+
+        - **双定界符**：中文标点同行多处如**“魂锁典狱长”**与**锤石**。中英数字混排如 LoL**“混排”**、2026**“年度”**、中文**C++**English、中文**100%**English、中文__双下划线__、LoL~~“删除线”~~与中文**`code`**A 均应准确开合；内侧空白如 ** 空格不加粗 ** 保持原样。
+        - **单定界符与防护**：*公式*：A*B、A*B和*高亮*、LoL*“高亮”*、中文*(说明)*中文 正常标黄；算式 A*B*C、2*3*4、**2*3*4=24**、2*(a+b)*3 与词内下划线 user_id_1、测试_v1_正式.png、范围 10~20 保持原样；带空格的中文 _下划线高亮_ 中文 生效。
+        - **转义字符**：\*\*字面星号\*\* 与 \*单星号\* 保持原样。
+        - **软换行空格**：**hello**
+          world（英文保留空格）；**中文**
+          测试（汉字不插空格）。
 
         ## 行内与块级 LaTeX 公式
 
-        质能方程 $E = mc^2$ 与欧拉恒等式 \(e^{i\pi} + 1 = 0\) 应与正文同基线排布，复杂分数如 $\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$ 会自动扩展行高。
+        质能方程 $E = mc^2$、紧贴中文的当$x>0$时与设$x=1$，则$y=2$，以及无歧义 \(e^{i\pi} + 1 = 0\)、a\(y>0\)b 均与正文同基线排布；复杂分数 $\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$ 会自动扩展行高。
 
-        含中文的公式 $\text{速度} = \frac{\text{路程}}{\text{时间}}$ 使用中文后备字体排版。
+        含中文的公式 $\text{速度} = \frac{\text{路程}}{\text{时间}}$ 与 $速度 = 路程 / 时间$ 使用中文后备字体排版；货币价格$5和$10、售价 $5，运费 10$ 左右、变量$a和$b 保持原样，且同行共存如价格$5和$10，公式$x$ 与变量$a和$b，满足$a+b=1$ 均应正常渲染；跳过 `$skip$`、`\(skip\)` 与 \$x\$。
 
         $$
         \int_{-\infty}^{+\infty} e^{-x^2}\,dx = \sqrt{\pi}, \qquad \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}
@@ -45,7 +54,7 @@ public sealed class HostCommands
         {
             private const int MAX_RETRY = 3;
 
-            // 返回格式化问候语
+            // 返回格式化问候语（代码块内 ** 与 $x$ 不应被解析）
             public static string Build(string name, int round) =>
                 $"Hello, {name}! Round [{round}/{MAX_RETRY}]";
         }
@@ -62,7 +71,14 @@ public sealed class HostCommands
 
         ## 列表、引用与表格
 
-        > 终末地风格引用块：支持嵌套段落与行内公式 $\alpha + \beta = \gamma$。
+        > 终末地风格引用块：支持行内公式 $\alpha + \beta = \gamma$ 与多行块级公式：
+        > \[
+        > \int_0^1 x^2\,dx = \frac{1}{3}
+        > \]
+
+        1. 有序列表第 1 项：**“中文标点”**与**嵌套子项**
+           - 嵌套无序子项，验证长句末尾样式接句末标点时的跨样式避头尾**效果**。
+        2. 有序列表第 2 项：任务列表如下
 
         - [x] 语法高亮（TextMateSharp）
         - [x] LaTeX 数学公式（CSharpMath）
@@ -70,13 +86,15 @@ public sealed class HostCommands
 
         | 项目 | 状态 | 数值 |
         | --- | :---: | ---: |
-        | 宿主文档卡片 | 正常 | 1200 |
+        | 宿主**“文档卡片”** | 正常 | 1200 |
         | 公式容错回退 | 正常 | 100% |
         | 单元格公式 | $$a^2 + b^2 = c^2$$ | 3 |
 
         ---
 
-        非法公式容错测试：$\invalidmacro{\frac{1}$ 应回退为纯文本而不影响整卡渲染。
+        ### 容错回退
+
+        非法公式 $\invalidmacro{\frac{1}$ 与无字形覆盖的公式 $\text{😀} + 1$ 应回退为纯文本而不影响整卡渲染。
         """;
 
     private static readonly HealthComponent[] ReportedComponents =

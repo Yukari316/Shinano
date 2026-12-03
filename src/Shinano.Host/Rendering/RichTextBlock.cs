@@ -48,8 +48,9 @@ internal sealed class RichTextBlock
         List<LineLayout> lines = [];
         List<Token> line = [];
         float width = 0;
-        foreach (Token token in tokens)
+        for (int index = 0; index < tokens.Count; index++)
         {
+            Token token = tokens[index];
             if (token.IsBreak)
             {
                 lines.Add(BuildLine(Trim(line), style));
@@ -59,16 +60,32 @@ internal sealed class RichTextBlock
             }
 
             if (token.IsSpace && line.Count == 0) continue;
-            if (width + token.Width > maxWidth && line.Any(item => !item.IsSpace))
+
+            // 将紧随其后的跨样式句末标点与当前词绑定为同一换行单元，避免标点孤立落到行首。
+            int unitEnd = index;
+            float unitWidth = token.Width;
+            while (unitEnd + 1 < tokens.Count && tokens[unitEnd + 1].StickToPrevious)
+            {
+                unitEnd++;
+                unitWidth += tokens[unitEnd].Width;
+            }
+
+            if (width + unitWidth > maxWidth && line.Any(item => !item.IsSpace))
             {
                 lines.Add(BuildLine(Trim(line), style));
                 line = [];
                 width = 0;
-                if (token.IsSpace) continue;
+                if (token.IsSpace)
+                {
+                    index = unitEnd;
+                    continue;
+                }
             }
 
-            line.Add(token);
-            width += token.Width;
+            for (int cursor = index; cursor <= unitEnd; cursor++)
+                line.Add(tokens[cursor]);
+            width += unitWidth;
+            index = unitEnd;
         }
 
         if (line.Count > 0) lines.Add(BuildLine(Trim(line), style));
@@ -193,10 +210,15 @@ internal sealed class RichTextBlock
 
                 if (IsClosingPunctuation(element))
                 {
-                    // 句末标点不放在行首：并入前一词。
+                    // 句末标点不放在行首：同样式内并入前一词，跨样式或紧跟公式时保持自身样式并标记粘连前一词。
                     if (word.Count > 0) word.Add(element);
-                    else if (tokens.Count > first && !tokens[^1].IsSpace && !tokens[^1].IsBreak)
-                        tokens[^1] = Measure(canvas, tokens[^1].Text + element, span.Style, typeface, size);
+                    else if (tokens.Count > first && !tokens[^1].IsSpace && !tokens[^1].IsBreak && tokens[^1].Formula is null)
+                        tokens[^1] = Measure(canvas, tokens[^1].Text + element, span.Style, typeface, size, tokens[^1].StickToPrevious);
+                    else if (tokens.Count > 0 && !tokens[^1].IsSpace && !tokens[^1].IsBreak)
+                    {
+                        tokens.Add(Measure(canvas, element, span.Style, typeface, size, stickToPrevious: true));
+                        continue;
+                    }
                     else word.Add(element);
                     if (IsStandalone(element)) Flush();
                     continue;
@@ -239,14 +261,15 @@ internal sealed class RichTextBlock
         return tokens;
     }
 
-    private static Token Measure(CardCanvas canvas, string text, SpanStyle style, SKTypeface typeface, float size) =>
+    private static Token Measure(CardCanvas canvas, string text, SpanStyle style, SKTypeface typeface, float size, bool stickToPrevious = false) =>
         new()
         {
-            Text     = text,
-            Style    = style,
-            Typeface = typeface,
-            Size     = size,
-            Width    = canvas.Painter.Measure(text, typeface, size)
+            Text            = text,
+            Style           = style,
+            Typeface        = typeface,
+            Size            = size,
+            Width           = canvas.Painter.Measure(text, typeface, size),
+            StickToPrevious = stickToPrevious
         };
 
     private static (SKTypeface Typeface, float Size) Face(CardCanvas canvas, SpanStyle span, RichTextStyle style) =>
@@ -314,24 +337,26 @@ internal sealed class RichTextBlock
         public required float                Size     { get; init; }
         public required float                Width    { get; init; }
         public          float                PadLeft  { get; init; }
-        public          bool                 IsSpace  { get; init; }
-        public          bool                 IsBreak  { get; init; }
-        public          RenderedMathFormula? Formula  { get; init; }
-        public          float                Scale    { get; init; } = 1f;
+        public          bool                 IsSpace         { get; init; }
+        public          bool                 IsBreak         { get; init; }
+        public          bool                 StickToPrevious { get; init; }
+        public          RenderedMathFormula? Formula         { get; init; }
+        public          float                Scale           { get; init; } = 1f;
 
         public Token Padded(float left, float right) =>
             new()
             {
-                Text     = Text,
-                Style    = Style,
-                Typeface = Typeface,
-                Size     = Size,
-                Width    = Width + left + right,
-                PadLeft  = PadLeft + left,
-                IsSpace  = IsSpace,
-                IsBreak  = IsBreak,
-                Formula  = Formula,
-                Scale    = Scale
+                Text            = Text,
+                Style           = Style,
+                Typeface        = Typeface,
+                Size            = Size,
+                Width           = Width + left + right,
+                PadLeft         = PadLeft + left,
+                IsSpace         = IsSpace,
+                IsBreak         = IsBreak,
+                StickToPrevious = StickToPrevious,
+                Formula         = Formula,
+                Scale           = Scale
             };
     }
 }
