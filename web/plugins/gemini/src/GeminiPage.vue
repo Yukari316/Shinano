@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { PhArrowsClockwise, PhPencilSimple, PhX } from '@phosphor-icons/vue'
+import { PhArrowsClockwise, PhPencilSimple, PhPlus, PhTrash, PhX } from '@phosphor-icons/vue'
 import { type ApiResult, callApi, jsonBody, type PluginPageContext } from '@shinano/plugin-sdk'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { ModelOption, ModelSettings, ScopeCandidate, ScopeKind, Scopes, UsageSummary } from './types'
+import type { AgentSessionScope, AgentToolItem, AgentToolsState, ModelOption, ModelSettings, ScopeCandidate, ScopeKind, Scopes, UsageSummary } from './types'
 
 const props = defineProps<{ context: PluginPageContext }>()
 
@@ -28,6 +28,11 @@ const EFFORT_LABELS: Record<string, string> = {
 }
 
 const ALL_EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh']
+const SESSION_SCOPE_LABELS: Record<AgentSessionScope, string> = {
+  groupShared: '群共享',
+  groupPersonal: '群个人',
+  private: '私聊'
+}
 
 const SYSTEM_PROMPT_MAX_LENGTH = 8000
 const error = ref('')
@@ -54,6 +59,12 @@ const scopeCandidates = ref<ScopeCandidate[]>([])
 const scopeLoading = ref(false)
 const scopeFilter = ref('')
 
+const toolsState = ref<AgentToolsState | null>(null)
+const toolsLoading = ref(false)
+const toolsSaving = ref(false)
+const toolModalOpen = ref(false)
+const toolFilter = ref('')
+
 const matchedModel = computed(() =>
   models.value.find((item) => item.id.toLowerCase() === normalizeModelId(selectedModel.value).toLowerCase()) ?? null
 )
@@ -79,6 +90,19 @@ const filteredCandidates = computed(() => {
   return keyword
     ? scopeCandidates.value.filter((candidate) => String(candidate.id).includes(keyword) || (candidate.name ?? '').includes(keyword))
     : scopeCandidates.value
+})
+
+const filteredAvailableTools = computed(() => {
+  const list = toolsState.value?.availableToAdd ?? []
+  const keyword = toolFilter.value.trim().toLowerCase()
+  if (!keyword) return list
+  return list.filter(
+    (item) =>
+      item.name.toLowerCase().includes(keyword) ||
+      item.displayName.toLowerCase().includes(keyword) ||
+      item.description.toLowerCase().includes(keyword) ||
+      item.pluginName.toLowerCase().includes(keyword)
+  )
 })
 
 watch(allowedEfforts, (allowed) => {
@@ -252,6 +276,52 @@ function describeScope(kind: ScopeKind): string {
   return scope.ids.length === 0 ? '空白名单（全部不响应）' : `白名单 · ${scope.ids.length} 个${noun}`
 }
 
+async function loadTools() {
+  toolsLoading.value = true
+  const result = await call<AgentToolsState>('/tools')
+  toolsLoading.value = false
+  if (result.ok && result.body) toolsState.value = result.body
+}
+
+async function toggleToolCallEnabled(enabled: boolean) {
+  error.value = ''
+  notice.value = ''
+  toolsSaving.value = true
+  const result = await call<AgentToolsState>('/tools/enabled', jsonBody('PUT', { enabled }))
+  toolsSaving.value = false
+  if (result.ok && result.body) {
+    toolsState.value = result.body
+    notice.value = enabled ? '已开启 Tool Call，立即生效' : '已关闭 Tool Call，立即生效'
+  }
+}
+
+async function setToolEnabled(tool: AgentToolItem, enabled: boolean) {
+  error.value = ''
+  notice.value = ''
+  toolsSaving.value = true
+  const result = await call<AgentToolsState>(
+    `/tools/item/${encodeURIComponent(tool.name)}`,
+    jsonBody('PUT', { enabled })
+  )
+  toolsSaving.value = false
+  if (result.ok && result.body) {
+    toolsState.value = result.body
+    notice.value = enabled ? `已添加工具「${tool.displayName}」，立即生效` : `已移除工具「${tool.displayName}」，立即生效`
+  }
+}
+
+async function openAddToolModal() {
+  error.value = ''
+  notice.value = ''
+  toolFilter.value = ''
+  toolModalOpen.value = true
+  await loadTools()
+}
+
+function formatSessionScope(scope: AgentSessionScope): string {
+  return SESSION_SCOPE_LABELS[scope] ?? scope
+}
+
 async function onSecretsUpdated(event: Event) {
   const detail = (event as CustomEvent<{ pluginId?: string }>).detail
   if (detail?.pluginId && detail.pluginId !== props.context.pluginId) return
@@ -265,7 +335,7 @@ async function onSecretsUpdated(event: Event) {
 
 onMounted(async () => {
   window.addEventListener('shinano:plugin-secrets-updated', onSecretsUpdated)
-  await Promise.all([loadUsage(), loadModelSettings(), refreshScopes()])
+  await Promise.all([loadUsage(), loadModelSettings(), refreshScopes(), loadTools()])
   if (modelSettings.value?.hasApiKey) {
     await fetchModels()
     notice.value = ''
@@ -436,6 +506,72 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <section class="flex flex-col gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <h3 class="font-semibold">Agent 工具（Tool Call）</h3>
+        <label v-if="toolsState" class="ml-auto flex cursor-pointer items-center gap-2 text-sm">
+          <span class="opacity-70">启用 Tool Call</span>
+          <input
+            type="checkbox"
+            class="toggle toggle-sm toggle-primary"
+            :checked="toolsState.toolCallEnabled"
+            :disabled="toolsSaving"
+            @change="toggleToolCallEnabled(($event.target as HTMLInputElement).checked)"
+          />
+        </label>
+        <button class="btn btn-sm" :disabled="toolsSaving" @click="openAddToolModal">
+          <PhPlus class="size-4" />添加工具
+          <span v-if="toolsState && toolsState.availableToAdd.length > 0" class="badge badge-xs badge-ghost tabular-nums">
+            {{ toolsState.availableToAdd.length }}
+          </span>
+        </button>
+        <button class="btn btn-ghost btn-xs btn-square" aria-label="刷新工具列表" :disabled="toolsLoading" @click="loadTools">
+          <PhArrowsClockwise class="size-4" :class="{ 'animate-spin': toolsLoading }" />
+        </button>
+      </div>
+      <p class="text-sm opacity-70">
+        只读工具首次发现时自动启用，有副作用的工具须手动添加；手动移除后不会再次自动启用。保存立即生效。
+      </p>
+      <p v-if="toolsState && !toolsState.toolCallEnabled" class="text-xs text-warning">
+        Tool Call 总开关已关闭，当前不会向模型暴露下方工具。
+      </p>
+
+      <div v-if="toolsState && toolsState.enabledTools.length > 0" class="flex flex-col gap-2">
+        <div
+          v-for="tool in toolsState.enabledTools"
+          :key="tool.name"
+          class="flex flex-wrap items-start gap-3 rounded-box bg-base-200 px-4 py-3 text-sm"
+          :class="{ 'opacity-65': !tool.pluginEnabled || !toolsState.toolCallEnabled }"
+        >
+          <div class="flex min-w-0 flex-1 flex-col gap-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-medium">{{ tool.displayName }}</span>
+              <span class="font-mono text-xs opacity-60">{{ tool.name }}</span>
+              <span class="badge badge-xs badge-ghost">{{ tool.pluginName }}</span>
+              <span class="badge badge-xs" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
+                {{ tool.isReadOnly ? '只读' : '有副作用' }}
+              </span>
+              <span v-for="scope in tool.allowedSessions" :key="scope" class="badge badge-xs badge-ghost">
+                {{ formatSessionScope(scope) }}
+              </span>
+              <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline">所属插件已停用</span>
+            </div>
+            <p class="text-xs opacity-70 [overflow-wrap:anywhere]">{{ tool.description }}</p>
+          </div>
+          <button
+            class="btn btn-ghost btn-xs ml-auto text-error"
+            :disabled="toolsSaving"
+            @click="setToolEnabled(tool, false)"
+          >
+            <PhTrash class="size-4" />移除
+          </button>
+        </div>
+      </div>
+      <div v-else-if="toolsState" class="rounded-box bg-base-200 px-4 py-3 text-sm opacity-70">
+        当前未启用任何 Agent 工具，可点击右上角「添加工具」手动启用。
+      </div>
+    </section>
+
     <Teleport to="body">
       <div v-if="scopeEditing" class="modal modal-open" role="dialog" aria-labelledby="gemini-scope-title">
         <div class="modal-box flex max-h-[80vh] w-11/12 max-w-md flex-col gap-3">
@@ -577,6 +713,76 @@ onBeforeUnmount(() => {
 
           <footer class="flex items-center justify-end gap-2">
             <button class="btn btn-sm" @click="usageDetailModal = null">关闭</button>
+          </footer>
+        </div>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="toolModalOpen"
+        class="modal modal-open"
+        role="dialog"
+        aria-labelledby="gemini-tool-modal-title"
+        @click.self="toolModalOpen = false"
+      >
+        <div class="modal-box flex max-h-[80vh] w-11/12 max-w-2xl flex-col gap-3">
+          <header class="flex items-center gap-2">
+            <h3 id="gemini-tool-modal-title" class="text-lg font-semibold">添加 Agent 工具</h3>
+            <button class="btn btn-ghost btn-sm btn-square ml-auto" aria-label="关闭" @click="toolModalOpen = false">
+              <PhX class="size-4" />
+            </button>
+          </header>
+          <p class="text-xs opacity-70">
+            展示当前尚未在 Gemini 中启用的已登记工具；标记「有副作用」的工具可能主动发消息或修改数据，请确认后再添加。
+          </p>
+          <input
+            v-model="toolFilter"
+            class="input input-sm w-full"
+            placeholder="按工具名、说明或所属插件筛选"
+            aria-label="筛选工具"
+          />
+          <div class="min-h-0 flex-1 overflow-y-auto">
+            <div v-if="toolsLoading" class="py-6 text-center">
+              <span class="loading loading-spinner loading-sm"></span>
+            </div>
+            <div v-else-if="filteredAvailableTools.length === 0" class="py-6 text-center text-sm opacity-60">
+              {{ (toolsState?.availableToAdd.length ?? 0) === 0 ? '没有更多可添加的工具' : '没有匹配的工具' }}
+            </div>
+            <div v-else class="flex flex-col gap-2">
+              <div
+                v-for="tool in filteredAvailableTools"
+                :key="tool.name"
+                class="flex flex-wrap items-start gap-3 rounded-box bg-base-200 px-3 py-2.5 text-sm"
+                :class="{ 'opacity-65': !tool.pluginEnabled }"
+              >
+                <div class="flex min-w-0 flex-1 flex-col gap-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-medium">{{ tool.displayName }}</span>
+                    <span class="font-mono text-xs opacity-60">{{ tool.name }}</span>
+                    <span class="badge badge-xs badge-ghost">{{ tool.pluginName }}</span>
+                    <span class="badge badge-xs" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
+                      {{ tool.isReadOnly ? '只读' : '有副作用' }}
+                    </span>
+                    <span v-for="scope in tool.allowedSessions" :key="scope" class="badge badge-xs badge-ghost">
+                      {{ formatSessionScope(scope) }}
+                    </span>
+                    <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline">所属插件已停用</span>
+                  </div>
+                  <p class="text-xs opacity-70 [overflow-wrap:anywhere]">{{ tool.description }}</p>
+                </div>
+                <button
+                  class="btn btn-primary btn-xs ml-auto"
+                  :disabled="toolsSaving"
+                  @click="setToolEnabled(tool, true)"
+                >
+                  <PhPlus class="size-3.5" />添加
+                </button>
+              </div>
+            </div>
+          </div>
+          <footer class="flex items-center justify-end gap-2">
+            <button class="btn btn-sm" @click="toolModalOpen = false">关闭</button>
           </footer>
         </div>
       </div>

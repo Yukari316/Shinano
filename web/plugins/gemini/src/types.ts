@@ -59,3 +59,22 @@ export interface UsageSummary {
   byModel: ModelUsageRow[]
   daily: DailyUsageRow[]
 }
+
+export type AgentSessionScope = 'groupShared' | 'groupPersonal' | 'private'
+
+export interface AgentToolItem {
+  name: string
+  displayName: string
+  description: string
+  pluginId: string
+  pluginName: string
+  pluginEnabled: boolean
+  isReadOnly: boolean
+  allowedSessions: AgentSessionScope[]
+}
+
+export interface AgentToolsState {
+  toolCallEnabled: boolean
+  enabledTools: AgentToolItem[]
+  availableToAdd: AgentToolItem[]
+}
