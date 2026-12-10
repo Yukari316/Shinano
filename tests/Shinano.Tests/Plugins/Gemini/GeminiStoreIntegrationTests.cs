@@ -155,8 +155,10 @@ public sealed class GeminiStoreIntegrationTests
         // 停用状态下可读取通用配置与机密状态，专有 API 不可访问。
         JsonObject? configForm = await client.GetFromJsonAsync<JsonObject>("/api/plugins/gemini/config", ct);
         Assert.Equal("#", configForm?["value"]?["triggerPrefix"]?.GetValue<string>());
-        Assert.Equal(2, configForm?["value"]?["groupMaxTurns"]?.GetValue<int>());
+        Assert.Equal(10, configForm?["value"]?["groupSharedMaxTurns"]?.GetValue<int>());
+        Assert.Equal(5, configForm?["value"]?["groupPersonalMaxTurns"]?.GetValue<int>());
         Assert.Equal(8, configForm?["value"]?["privateMaxTurns"]?.GetValue<int>());
+        Assert.Equal(240, configForm?["value"]?["timeoutSeconds"]?.GetValue<int>());
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/plugin-api/gemini/model", ct)).StatusCode);
 
         // 启用插件后专有页面与 API 生效。
@@ -233,9 +235,31 @@ public sealed class GeminiStoreIntegrationTests
         Assert.Equal(30, usage?["days"]?.GetValue<int>());
         Assert.Equal(0, usage?["totals"]?["requestCount"]?.GetValue<long>());
 
+        // 查询 Agent 工具接口：只读内置工具 gemini_fetch_group_history 自动启用，支持手动移除/重新添加与总开关切换。
+        JsonObject? toolsBefore = await client.GetFromJsonAsync<JsonObject>("/api/plugin-api/gemini/tools", ct);
+        Assert.True(toolsBefore?["toolCallEnabled"]?.GetValue<bool>());
+        Assert.Equal(
+            "gemini_fetch_group_history",
+            Assert.Single(toolsBefore?["enabledTools"]?.AsArray() ?? [])?["name"]?.GetValue<string>());
+
+        HttpResponseMessage removeTool = await client.PutAsJsonAsync(
+            "/api/plugin-api/gemini/tools/item/gemini_fetch_group_history",
+            new JsonObject { ["enabled"] = false },
+            ct);
+        Assert.Equal(HttpStatusCode.OK, removeTool.StatusCode);
+        JsonObject? toolsAfterRemove = await removeTool.Content.ReadFromJsonAsync<JsonObject>(ct);
+        Assert.Empty(toolsAfterRemove?["enabledTools"]?.AsArray() ?? [null]);
+        Assert.Single(toolsAfterRemove?["availableToAdd"]?.AsArray() ?? []);
+
+        HttpResponseMessage reAddTool = await client.PutAsJsonAsync(
+            "/api/plugin-api/gemini/tools/item/gemini_fetch_group_history",
+            new JsonObject { ["enabled"] = true },
+            ct);
+        Assert.Equal(HttpStatusCode.OK, reAddTool.StatusCode);
+
         // 经模拟 Milky 连接推送群消息，验证白名单放行与 #新对话 命令端到端回复。
         await panel.Plugins.Server.PushGroupMessageAsync(PluginHarness.GROUP_ID, PluginHarness.MEMBER_ID, "member", "#新对话");
-        await panel.Plugins.ExpectReplyAsync("好，前面聊的我全忘光了！");
+        await panel.Plugins.ExpectReplyAsync("前面聊的忘光了喵！");
 
         // 停用插件后专有 API 恢复 404。
         await panel.Plugins.Runtime.DisableAsync("gemini", ct);
@@ -243,7 +267,8 @@ public sealed class GeminiStoreIntegrationTests
     }
 
     private static Task ClearTablesAsync(HostInfrastructure infrastructure) =>
-        infrastructure.Database.Global.Ado.ExecuteCommandAsync("DROP TABLE IF EXISTS gemini_scope, gemini_model_settings, gemini_usage_daily");
+        infrastructure.Database.Global.Ado.ExecuteCommandAsync(
+            "DROP TABLE IF EXISTS gemini_scope, gemini_model_settings, gemini_usage_daily, gemini_tool_config, gemini_tool_preference");
 
     private sealed class GlobalDatabase : IPluginDatabase
     {
@@ -293,6 +318,10 @@ public sealed class GeminiStoreIntegrationTests
         public void OnEnabledChanged(Action<bool> handler) => throw new NotSupportedException();
 
         public IPluginNotices Notices => throw new NotSupportedException();
+
+        public IPluginChatArchive ChatArchive => throw new NotSupportedException();
+
+        public IPluginAgentTools AgentTools => throw new NotSupportedException();
 
         public IPluginConfig<T> Config<T>() where T : class, new() => throw new NotSupportedException();
 

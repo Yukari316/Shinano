@@ -161,7 +161,16 @@ public sealed class GeminiApiClient : IDisposable
         int totalTimeoutSeconds = Math.Clamp(request.TimeoutSeconds, MIN_TOTAL_TIMEOUT_SEC, MAX_TOTAL_TIMEOUT_SEC);
         TimeSpan totalTimeout = TimeSpan.FromSeconds(totalTimeoutSeconds);
         DateTimeOffset startedAt = _time.GetUtcNow();
-        DateTimeOffset deadline = startedAt + totalTimeout;
+        DateTimeOffset deadline = request.Deadline ?? (startedAt + totalTimeout);
+        if (deadline <= startedAt)
+        {
+            throw new GeminiApiTimeoutException(
+                $"整轮 Gemini 交互已超过总超时上限（{totalTimeoutSeconds} 秒）",
+                interactionId: null,
+                TimeSpan.Zero,
+                pollCount: 0,
+                PHASE_CREATE);
+        }
 
         string createBody;
         HttpStatusCode createStatus;
@@ -228,25 +237,33 @@ public sealed class GeminiApiClient : IDisposable
     internal static JsonObject BuildCreatePayload(GeminiGenerateRequest request, string modelId)
     {
         JsonArray inputItems = [];
-        if (!string.IsNullOrEmpty(request.Prompt))
+        if (request.FunctionResults.Count > 0)
         {
-            inputItems.Add(
-                new JsonObject
-                {
-                    ["type"] = "text",
-                    ["text"] = request.Prompt
-                });
+            foreach (GeminiFunctionResultPart functionResult in request.FunctionResults)
+                inputItems.Add(BuildFunctionResultNode(functionResult));
         }
-
-        foreach (GeminiMediaPart media in request.Images)
+        else
         {
-            inputItems.Add(
-                new JsonObject
-                {
-                    ["type"]      = "image",
-                    ["mime_type"] = media.MediaType,
-                    ["data"]      = Convert.ToBase64String(media.Data)
-                });
+            if (!string.IsNullOrEmpty(request.Prompt))
+            {
+                inputItems.Add(
+                    new JsonObject
+                    {
+                        ["type"] = "text",
+                        ["text"] = request.Prompt
+                    });
+            }
+
+            foreach (GeminiMediaPart media in request.Images)
+            {
+                inputItems.Add(
+                    new JsonObject
+                    {
+                        ["type"]      = "image",
+                        ["mime_type"] = media.MediaType,
+                        ["data"]      = Convert.ToBase64String(media.Data)
+                    });
+            }
         }
 
         JsonObject payload = new()
@@ -274,18 +291,78 @@ public sealed class GeminiApiClient : IDisposable
             payload["generation_config"] = generationConfig;
         }
 
+        JsonArray tools = [];
         if (request.EnableGoogleSearch)
         {
-            payload["tools"] = new JsonArray
-            {
+            tools.Add(
                 new JsonObject
                 {
                     ["type"] = "google_search"
-                }
-            };
+                });
         }
 
+        foreach (GeminiFunctionToolDeclaration tool in request.FunctionTools)
+        {
+            tools.Add(
+                new JsonObject
+                {
+                    ["type"]        = "function",
+                    ["name"]        = tool.Name,
+                    ["description"] = tool.Description,
+                    ["parameters"]  = tool.ParametersSchema.DeepClone()
+                });
+        }
+
+        if (tools.Count > 0)
+            payload["tools"] = tools;
+
         return payload;
+    }
+
+    private static JsonObject BuildFunctionResultNode(GeminiFunctionResultPart functionResult)
+    {
+        JsonArray resultItems = [];
+        if (!string.IsNullOrEmpty(functionResult.Text))
+        {
+            resultItems.Add(
+                new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = functionResult.Text
+                });
+        }
+
+        foreach (GeminiMediaPart media in functionResult.Images)
+        {
+            resultItems.Add(
+                new JsonObject
+                {
+                    ["type"]      = "image",
+                    ["mime_type"] = media.MediaType,
+                    ["data"]      = Convert.ToBase64String(media.Data)
+                });
+        }
+
+        if (resultItems.Count == 0)
+        {
+            resultItems.Add(
+                new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = "{}"
+                });
+        }
+
+        JsonObject node = new()
+        {
+            ["type"]    = "function_result",
+            ["name"]    = functionResult.Name,
+            ["call_id"] = functionResult.CallId,
+            ["result"]  = resultItems
+        };
+        if (functionResult.IsError)
+            node["is_error"] = true;
+        return node;
     }
 
     /// <summary>解析 Interactions API 终态响应体 JSON（独立公开便于单元测试断言）。</summary>
@@ -319,17 +396,16 @@ public sealed class GeminiApiClient : IDisposable
         if (string.Equals(status, STATUS_CANCELLED, StringComparison.OrdinalIgnoreCase))
             throw new GeminiApiException("交互任务已被取消", usage: usage, elapsed: elapsed, phase: PHASE_POLL);
 
-        if (string.Equals(status, STATUS_REQUIRES_ACTION, StringComparison.OrdinalIgnoreCase))
-            throw new GeminiApiException("模型返回未支持的客户端工具动作（requires_action）", usage: usage, elapsed: elapsed, phase: PHASE_POLL);
-
         bool isCompleted = string.Equals(status, STATUS_COMPLETED, StringComparison.OrdinalIgnoreCase);
         bool isIncomplete = string.Equals(status, STATUS_INCOMPLETE, StringComparison.OrdinalIgnoreCase);
-        if (!isCompleted && !isIncomplete)
+        bool isRequiresAction = string.Equals(status, STATUS_REQUIRES_ACTION, StringComparison.OrdinalIgnoreCase);
+        if (!isCompleted && !isIncomplete && !isRequiresAction)
             throw new GeminiApiException($"交互以未知状态结束（{(status.Length > 0 ? status : "空")}）", usage: usage, elapsed: elapsed, phase: PHASE_POLL);
 
         List<string> answerSegments = [];
         List<string> thoughtSegments = [];
         List<GeminiSearchSource> sources = [];
+        List<GeminiFunctionCall> functionCalls = [];
         HashSet<string> seenSources = new(StringComparer.OrdinalIgnoreCase);
         int sourceLimit = Math.Clamp(maxSearchSources, 1, 20);
 
@@ -349,8 +425,16 @@ public sealed class GeminiApiClient : IDisposable
                 {
                     ReadModelOutputStep(step, answerSegments, sources, seenSources, sourceLimit);
                 }
+                else if (string.Equals(stepType, "function_call", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (ReadFunctionCallStep(step) is { } call)
+                        functionCalls.Add(call);
+                }
             }
         }
+
+        if (isRequiresAction && functionCalls.Count == 0)
+            throw new GeminiApiException("模型返回 requires_action 但未包含有效的 function_call 动作", usage: usage, elapsed: elapsed, phase: PHASE_POLL);
 
         return new GeminiGenerateResponse
         {
@@ -361,7 +445,9 @@ public sealed class GeminiApiClient : IDisposable
             Usage          = usage,
             Elapsed        = elapsed,
             PollCount      = pollCount,
-            IsIncomplete   = isIncomplete
+            IsIncomplete   = isIncomplete,
+            RequiresAction = isRequiresAction,
+            FunctionCalls  = functionCalls
         };
     }
 
@@ -722,6 +808,56 @@ public sealed class GeminiApiClient : IDisposable
             : string.Empty;
         return (id, status);
     }
+
+    private static readonly JsonElement EmptyArgumentsObject = CreateEmptyArguments();
+
+    private static JsonElement CreateEmptyArguments()
+    {
+        using JsonDocument doc = JsonDocument.Parse("{}");
+        return doc.RootElement.Clone();
+    }
+
+    private static GeminiFunctionCall? ReadFunctionCallStep(JsonElement step)
+    {
+        string callId = TryReadString(step, "id");
+        if (callId.Length == 0) callId = TryReadString(step, "call_id");
+        string name = TryReadString(step, "name");
+        if (callId.Length == 0 || name.Length == 0) return null;
+
+        JsonElement arguments = EmptyArgumentsObject;
+        if (step.TryGetProperty("arguments", out JsonElement argsElement))
+        {
+            if (argsElement.ValueKind == JsonValueKind.Object)
+            {
+                arguments = argsElement.Clone();
+            }
+            else if (argsElement.ValueKind == JsonValueKind.String && argsElement.GetString() is { Length: > 0 } rawJson)
+            {
+                try
+                {
+                    using JsonDocument parsed = JsonDocument.Parse(rawJson);
+                    if (parsed.RootElement.ValueKind == JsonValueKind.Object)
+                        arguments = parsed.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    // 参数字符串无法解析为对象时保留空对象，交由工具边界返回参数错误给模型。
+                }
+            }
+        }
+
+        return new GeminiFunctionCall
+        {
+            CallId    = callId,
+            Name      = name,
+            Arguments = arguments
+        };
+    }
+
+    private static string TryReadString(JsonElement element, string propertyName) =>
+        element.TryGetProperty(propertyName, out JsonElement value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()?.Trim() ?? string.Empty
+            : string.Empty;
 
     private static void ReadThoughtStep(JsonElement step, List<string> thoughtSegments)
     {

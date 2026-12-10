@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
 namespace Shinano.Plugin.Gemini.Api;
 
 /// <summary>从 Gemini API 拉取到的单个可用模型信息。</summary>
@@ -29,6 +32,51 @@ public sealed class GeminiMediaPart
     public required byte[] Data { get; init; }
 }
 
+/// <summary>向 Gemini Interactions API 声明的一个自定义函数工具。</summary>
+public sealed class GeminiFunctionToolDeclaration
+{
+    /// <summary>工具唯一名称。</summary>
+    public required string Name { get; init; }
+
+    /// <summary>工具功能描述。</summary>
+    public required string Description { get; init; }
+
+    /// <summary>工具参数的 JSON Schema 对象。</summary>
+    public required JsonObject ParametersSchema { get; init; }
+}
+
+/// <summary>模型在 <c>requires_action</c> 状态返回的一次函数调用请求。</summary>
+public sealed class GeminiFunctionCall
+{
+    /// <summary>本次调用的唯一 ID，回传结果时须与 <c>call_id</c> 精确匹配。</summary>
+    public required string CallId { get; init; }
+
+    /// <summary>被调用的函数名称。</summary>
+    public required string Name { get; init; }
+
+    /// <summary>模型生成的调用参数 JSON 对象。</summary>
+    public required JsonElement Arguments { get; init; }
+}
+
+/// <summary>回传给 Gemini Interactions API 的一条函数执行结果（支持文本与多模态图片）。</summary>
+public sealed class GeminiFunctionResultPart
+{
+    /// <summary>对应 <see cref="GeminiFunctionCall.CallId" /> 的调用 ID。</summary>
+    public required string CallId { get; init; }
+
+    /// <summary>对应 <see cref="GeminiFunctionCall.Name" /> 的函数名称。</summary>
+    public required string Name { get; init; }
+
+    /// <summary>结果文本或 JSON 字符串。</summary>
+    public string Text { get; init; } = string.Empty;
+
+    /// <summary>可选的多模态图片结果列表。</summary>
+    public IReadOnlyList<GeminiMediaPart> Images { get; init; } = [];
+
+    /// <summary>是否代表工具执行出错。</summary>
+    public bool IsError { get; init; }
+}
+
 /// <summary>调用官方 Gemini Interactions API 的完整请求参数。</summary>
 public sealed class GeminiGenerateRequest
 {
@@ -50,14 +98,20 @@ public sealed class GeminiGenerateRequest
     /// <summary>可选系统提示词。</summary>
     public string SystemPrompt { get; init; } = string.Empty;
 
-    /// <summary>续聊时引用的上一轮交互 ID；新对话第 1 轮为 null。</summary>
+    /// <summary>续聊或工具结果续跳时引用的上一轮交互 ID；新对话第 1 轮为 null。</summary>
     public string? PreviousInteractionId { get; init; }
 
-    /// <summary>本轮提问文本（仅发送图片时可为空）。</summary>
+    /// <summary>本轮提问文本（仅发送图片或提交工具结果时可为空）。</summary>
     public string Prompt { get; init; } = string.Empty;
 
     /// <summary>本轮附带的图片列表。</summary>
     public IReadOnlyList<GeminiMediaPart> Images { get; init; } = [];
+
+    /// <summary>本次可供模型调用的自定义函数工具声明列表。</summary>
+    public IReadOnlyList<GeminiFunctionToolDeclaration> FunctionTools { get; init; } = [];
+
+    /// <summary>工具调用续跳时回传的函数执行结果列表；非空时替代普通文本与图片作为本次 <c>input</c>。</summary>
+    public IReadOnlyList<GeminiFunctionResultPart> FunctionResults { get; init; } = [];
 
     /// <summary>是否请求模型返回思考摘要。</summary>
     public bool IncludeThoughts { get; init; }
@@ -69,7 +123,10 @@ public sealed class GeminiGenerateRequest
     public int MaxSearchSources { get; init; } = 5;
 
     /// <summary>整轮交互总等待超时秒数。</summary>
-    public int TimeoutSeconds { get; init; } = 120;
+    public int TimeoutSeconds { get; init; } = 240;
+
+    /// <summary>可选：由多步工具循环共享的绝对截止时间（UTC）；未指定时按 <see cref="TimeoutSeconds" /> 计算。</summary>
+    public DateTimeOffset? Deadline { get; init; }
 }
 
 /// <summary>Google Search Grounding 返回的一条去重参考来源。</summary>
@@ -115,6 +172,25 @@ public sealed class GeminiUsageMetadata
             return 0;
         }
     }
+
+    /// <summary>合并两次交互调用的 token 用量统计（用于同轮多步工具调用汇总）。</summary>
+    public static GeminiUsageMetadata? Combine(GeminiUsageMetadata? left, GeminiUsageMetadata? right)
+    {
+        if (left is null) return right;
+        if (right is null) return left;
+
+        return new GeminiUsageMetadata
+        {
+            PromptTokens     = SumNullable(left.PromptTokens, right.PromptTokens),
+            CachedTokens     = SumNullable(left.CachedTokens, right.CachedTokens),
+            CandidatesTokens = SumNullable(left.CandidatesTokens, right.CandidatesTokens),
+            ThoughtsTokens   = SumNullable(left.ThoughtsTokens, right.ThoughtsTokens),
+            TotalTokens      = SumNullable(left.TotalTokens, right.TotalTokens)
+        };
+    }
+
+    private static int? SumNullable(int? left, int? right) =>
+        left.HasValue || right.HasValue ? (left ?? 0) + (right ?? 0) : null;
 
     /// <summary>按给定耗时计算输出 token 生成速度（tokens/s）。</summary>
     public double TokensPerSecond(TimeSpan elapsed) =>
@@ -172,6 +248,12 @@ public sealed class GeminiGenerateResponse
 
     /// <summary>上游是否以 <c>incomplete</c>（如触及输出上限截断）状态结束。</summary>
     public bool IsIncomplete { get; init; }
+
+    /// <summary>上游是否以 <c>requires_action</c> 暂停等待客户端执行函数调用。</summary>
+    public bool RequiresAction { get; init; }
+
+    /// <summary>上游请求客户端执行的函数调用列表（仅 <see cref="RequiresAction" /> 为 true 时非空）。</summary>
+    public IReadOnlyList<GeminiFunctionCall> FunctionCalls { get; init; } = [];
 }
 
 /// <summary>Gemini API 返回非成功状态、网络异常或响应无效时的异常。</summary>

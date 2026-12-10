@@ -1,29 +1,40 @@
+using Shinano.Framework.Plugins;
 using Sora.Core.Types;
 
 namespace Shinano.Plugin.Gemini.Chat;
 
 /// <summary>
-/// 纯内存的 Gemini 对话会话状态存储：群聊按「群 + 发言者」独立，好友私聊按发言者独立。
-/// 多轮上下文保存在 Google 服务端，此处仅保存上一轮成功回复的 <c>interaction_id</c>、已完成轮数、当前对话累计 token 消耗、最后回复时间与并发锁；
+/// 纯内存的 Gemini 对话会话状态存储：分为群共享会话（按群共用）、群内个人会话（按「群 + 发言者」独立）
+/// 与好友私聊会话（按发言者独立）三类。多轮上下文由 Google 服务端保存，此处仅维护上一轮成功的
+/// <c>interaction_id</c>、已完成轮数、当前对话累计 token 消耗、最后回复时间、群共享历史增量水位线与并发锁；
 /// 达到轮数上限、闲置超时、清空或进程重启均丢弃本地引用并开启新对话。线程安全。
 /// </summary>
 public sealed class GeminiConversationStore
 {
-    private readonly Lock                                                  _sync     = new();
-    private readonly Dictionary<(GroupId GroupId, UserId UserId), Session> _sessions = [];
-    private readonly TimeProvider                                          _time;
+    private const int MAX_CONSUMED_MESSAGE_IDS = 512;
+
+    private readonly Lock                                                            _sync     = new();
+    private readonly Dictionary<(AgentSessionKind Kind, GroupId GroupId, UserId UserId), Session> _sessions = [];
+    private readonly TimeProvider                                                    _time;
 
     /// <summary>创建会话存储。</summary>
     public GeminiConversationStore(TimeProvider time) => _time = time;
 
     /// <summary>
-    /// 尝试开始一轮对话：若该发言者在当前会话已有生成中的请求则返回 false；
-    /// 否则返回用于本次 Interactions API 请求的上一轮 <c>interaction_id</c>、累计 token 与本轮序号（超轮或闲置超时时从第 1 轮开始，提交前不破坏旧状态）。
+    /// 尝试开始一轮对话：若目标会话已有生成中的请求则返回 false；
+    /// 否则返回用于本次 Interactions API 请求的上一轮 <c>interaction_id</c>、群共享增量水位线、
+    /// 已消费消息集合与本轮序号（超轮或闲置超时时从第 1 轮开始，提交前不破坏旧状态）。
     /// </summary>
-    public bool TryBeginTurn(GroupId groupId, UserId userId, int maxTurns, TimeSpan idleTimeout, out GeminiTurnLease lease)
+    public bool TryBeginTurn(
+        AgentSessionKind    sessionKind,
+        GroupId             groupId,
+        UserId              userId,
+        int                 maxTurns,
+        TimeSpan            idleTimeout,
+        out GeminiTurnLease lease)
     {
         int effectiveLimit = Math.Max(1, maxTurns);
-        (GroupId GroupId, UserId UserId) key = (groupId, userId);
+        (AgentSessionKind Kind, GroupId GroupId, UserId UserId) key = NormalizeKey(sessionKind, groupId, userId);
         DateTimeOffset now = _time.GetUtcNow();
 
         lock (_sync)
@@ -47,26 +58,34 @@ public sealed class GeminiConversationStore
 
             lease = new GeminiTurnLease
             {
-                GroupId               = groupId,
-                UserId                = userId,
-                ResetPrevious         = willReset && session.CompletedTurns > 0,
-                TurnNumber            = willReset ? 1 : session.CompletedTurns + 1,
-                TurnLimit             = effectiveLimit,
-                PreviousInteractionId = willReset ? null : session.LastInteractionId,
-                PreviousTotalTokens   = willReset ? 0 : session.CumulativeTotalTokens,
-                SessionVersion        = session.Version
+                SessionKind             = key.Kind,
+                GroupId                 = key.GroupId,
+                UserId                  = key.UserId,
+                ResetPrevious           = willReset && session.CompletedTurns > 0,
+                TurnNumber              = willReset ? 1 : session.CompletedTurns + 1,
+                TurnLimit               = effectiveLimit,
+                PreviousInteractionId   = willReset ? null : session.LastInteractionId,
+                PreviousTotalTokens     = willReset ? 0 : session.CumulativeTotalTokens,
+                PreviousHistoryWatermark = willReset ? null : session.HistoryWatermark,
+                ConsumedMessageIds       = willReset ? new HashSet<long>() : new HashSet<long>(session.ConsumedMessageIds),
+                SessionVersion           = session.Version
             };
             return true;
         }
     }
 
     /// <summary>
-    /// 提交一轮成功完成的对话，更新最新 <c>interaction_id</c>、累计 token 消耗与闲置计时；
+    /// 提交一轮成功完成的对话，更新最新 <c>interaction_id</c>、累计 token 消耗、闲置计时与群共享历史水位线；
     /// 若本轮执行期间会话被清空，则仅释放并发锁不回写已失效的上下文；达到轮数上限时直接释放会话。
     /// </summary>
-    public void CommitTurn(GeminiTurnLease lease, string interactionId, long turnTotalTokens = 0)
+    public void CommitTurn(
+        GeminiTurnLease       lease,
+        string                interactionId,
+        long                  turnTotalTokens    = 0,
+        ChatArchiveCursor?    newHistoryWatermark = null,
+        IEnumerable<long>?    consumedMessageIds = null)
     {
-        (GroupId GroupId, UserId UserId) key = (lease.GroupId, lease.UserId);
+        (AgentSessionKind Kind, GroupId GroupId, UserId UserId) key = (lease.SessionKind, lease.GroupId, lease.UserId);
         long addedTokens = Math.Max(0, turnTotalTokens);
         DateTimeOffset now = _time.GetUtcNow();
         lock (_sync)
@@ -85,6 +104,9 @@ public sealed class GeminiConversationStore
                 session.LastInteractionId = null;
                 session.CompletedTurns = 0;
                 session.CumulativeTotalTokens = 0;
+                session.HistoryWatermark = null;
+                session.ConsumedMessageIds.Clear();
+                session.ConsumedOrder.Clear();
             }
 
             session.CompletedTurns++;
@@ -97,16 +119,21 @@ public sealed class GeminiConversationStore
 
             session.LastInteractionId = interactionId;
             session.LastReplyAt = now;
+            if (newHistoryWatermark is { } watermark)
+                session.HistoryWatermark = watermark;
+            if (consumedMessageIds is not null)
+                RecordConsumedMessageIds(session, consumedMessageIds);
             session.InFlight = false;
         }
     }
 
     /// <summary>
-    /// 取消一轮未成功的对话，释放并发锁；<paramref name="invalidateContext" /> 为 true 时同时清除本地已失效的上游引用与累计消耗。
+    /// 取消一轮未成功的对话，释放并发锁（不推进群共享水位线）；
+    /// <paramref name="invalidateContext" /> 为 true 时同时清除本地已失效的上游引用与累计消耗。
     /// </summary>
     public void AbortTurn(GeminiTurnLease lease, bool invalidateContext = false)
     {
-        (GroupId GroupId, UserId UserId) key = (lease.GroupId, lease.UserId);
+        (AgentSessionKind Kind, GroupId GroupId, UserId UserId) key = (lease.SessionKind, lease.GroupId, lease.UserId);
         lock (_sync)
         {
             if (!_sessions.TryGetValue(key, out Session? session)) return;
@@ -117,6 +144,9 @@ public sealed class GeminiConversationStore
                 session.LastInteractionId = null;
                 session.CompletedTurns = 0;
                 session.CumulativeTotalTokens = 0;
+                session.HistoryWatermark = null;
+                session.ConsumedMessageIds.Clear();
+                session.ConsumedOrder.Clear();
                 session.Version++;
                 _sessions.Remove(key);
                 return;
@@ -126,16 +156,19 @@ public sealed class GeminiConversationStore
         }
     }
 
-    /// <summary>清空发言者在当前会话的对话上下文；若当前有生成中请求，仍可递增版本号阻止其完成时回写旧上下文。</summary>
-    public void Clear(GroupId groupId, UserId userId)
+    /// <summary>清空指定会话的对话上下文；若当前有生成中请求，仍可递增版本号阻止其完成时回写旧上下文。</summary>
+    public void Clear(AgentSessionKind sessionKind, GroupId groupId, UserId userId)
     {
-        (GroupId GroupId, UserId UserId) key = (groupId, userId);
+        (AgentSessionKind Kind, GroupId GroupId, UserId UserId) key = NormalizeKey(sessionKind, groupId, userId);
         lock (_sync)
         {
             if (!_sessions.TryGetValue(key, out Session? session)) return;
             session.LastInteractionId = null;
             session.CompletedTurns = 0;
             session.CumulativeTotalTokens = 0;
+            session.HistoryWatermark = null;
+            session.ConsumedMessageIds.Clear();
+            session.ConsumedOrder.Clear();
             session.Version++;
             if (!session.InFlight) _sessions.Remove(key);
         }
@@ -148,40 +181,77 @@ public sealed class GeminiConversationStore
         DateTimeOffset now = _time.GetUtcNow();
         lock (_sync)
         {
-            (GroupId GroupId, UserId UserId)[] expired =
+            (AgentSessionKind Kind, GroupId GroupId, UserId UserId)[] expired =
             [
                 .. _sessions.Where(pair => !pair.Value.InFlight && (pair.Value.CompletedTurns == 0 || IsExpired(pair.Value, now, idleTimeout)))
                             .Select(pair => pair.Key)
             ];
-            foreach ((GroupId GroupId, UserId UserId) key in expired) _sessions.Remove(key);
+            foreach ((AgentSessionKind Kind, GroupId GroupId, UserId UserId) key in expired) _sessions.Remove(key);
             return expired.Length;
         }
     }
 
     /// <summary>查询当前已完成轮数（供测试核对）。</summary>
-    internal int GetCompletedTurns(GroupId groupId, UserId userId)
+    internal int GetCompletedTurns(AgentSessionKind sessionKind, GroupId groupId, UserId userId)
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue((groupId, userId), out Session? session) ? session.CompletedTurns : 0;
+            return _sessions.TryGetValue(NormalizeKey(sessionKind, groupId, userId), out Session? session) ? session.CompletedTurns : 0;
         }
     }
 
     /// <summary>查询当前会话持有的上游交互 ID（供测试核对）。</summary>
-    internal string? GetLastInteractionId(GroupId groupId, UserId userId)
+    internal string? GetLastInteractionId(AgentSessionKind sessionKind, GroupId groupId, UserId userId)
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue((groupId, userId), out Session? session) ? session.LastInteractionId : null;
+            return _sessions.TryGetValue(NormalizeKey(sessionKind, groupId, userId), out Session? session) ? session.LastInteractionId : null;
         }
     }
 
     /// <summary>查询当前会话累计消耗的总 token 数（供测试核对）。</summary>
-    internal long GetCumulativeTotalTokens(GroupId groupId, UserId userId)
+    internal long GetCumulativeTotalTokens(AgentSessionKind sessionKind, GroupId groupId, UserId userId)
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue((groupId, userId), out Session? session) ? session.CumulativeTotalTokens : 0;
+            return _sessions.TryGetValue(NormalizeKey(sessionKind, groupId, userId), out Session? session) ? session.CumulativeTotalTokens : 0;
+        }
+    }
+
+    /// <summary>查询群共享会话当前的增量水位线（供测试核对）。</summary>
+    internal ChatArchiveCursor? GetHistoryWatermark(GroupId groupId)
+    {
+        lock (_sync)
+        {
+            return _sessions.TryGetValue(NormalizeKey(AgentSessionKind.GroupShared, groupId, default), out Session? session)
+                ? session.HistoryWatermark
+                : null;
+        }
+    }
+
+    private static (AgentSessionKind Kind, GroupId GroupId, UserId UserId) NormalizeKey(
+        AgentSessionKind sessionKind,
+        GroupId          groupId,
+        UserId           userId) =>
+        sessionKind switch
+        {
+            AgentSessionKind.GroupShared   => (AgentSessionKind.GroupShared, groupId, default),
+            AgentSessionKind.GroupPersonal => (AgentSessionKind.GroupPersonal, groupId, userId),
+            AgentSessionKind.Private       => (AgentSessionKind.Private, default, userId),
+            _                              => throw new ArgumentOutOfRangeException(nameof(sessionKind), sessionKind, "不支持的会话类型")
+        };
+
+    private static void RecordConsumedMessageIds(Session session, IEnumerable<long> messageIds)
+    {
+        foreach (long messageId in messageIds)
+        {
+            if (messageId <= 0 || !session.ConsumedMessageIds.Add(messageId)) continue;
+            session.ConsumedOrder.Enqueue(messageId);
+            while (session.ConsumedOrder.Count > MAX_CONSUMED_MESSAGE_IDS)
+            {
+                long oldest = session.ConsumedOrder.Dequeue();
+                session.ConsumedMessageIds.Remove(oldest);
+            }
         }
     }
 
@@ -190,22 +260,28 @@ public sealed class GeminiConversationStore
 
     private sealed class Session
     {
-        public string?        LastInteractionId     { get; set; }
-        public int            CompletedTurns        { get; set; }
-        public long           CumulativeTotalTokens { get; set; }
-        public DateTimeOffset LastReplyAt           { get; set; }
-        public bool           InFlight              { get; set; }
-        public long           Version               { get; set; }
+        public string?            LastInteractionId     { get; set; }
+        public int                CompletedTurns        { get; set; }
+        public long               CumulativeTotalTokens { get; set; }
+        public DateTimeOffset     LastReplyAt           { get; set; }
+        public ChatArchiveCursor? HistoryWatermark      { get; set; }
+        public HashSet<long>      ConsumedMessageIds    { get; } = [];
+        public Queue<long>        ConsumedOrder         { get; } = [];
+        public bool               InFlight              { get; set; }
+        public long               Version               { get; set; }
     }
 }
 
 /// <summary>一次已占位的对话轮次租约。</summary>
 public readonly struct GeminiTurnLease
 {
+    /// <summary>会话类型。</summary>
+    public AgentSessionKind SessionKind { get; init; }
+
     /// <summary>群号；私聊为 default。</summary>
     public GroupId GroupId { get; init; }
 
-    /// <summary>发言者。</summary>
+    /// <summary>发言者；群共享会话为 default。</summary>
     public UserId UserId { get; init; }
 
     /// <summary>本次是否因超轮或闲置超时而重置了之前的上下文。</summary>
@@ -222,6 +298,12 @@ public readonly struct GeminiTurnLease
 
     /// <summary>本次对话在当前轮之前已累计消耗的总 token 数；新对话第 1 轮为 0。</summary>
     public long PreviousTotalTokens { get; init; }
+
+    /// <summary>群共享会话上一轮已注入记录的水位线；新对话第 1 轮或非共享会话为 null。</summary>
+    public ChatArchiveCursor? PreviousHistoryWatermark { get; init; }
+
+    /// <summary>本次会话此前已消费的协议消息 ID 快照（含历史轮次触发消息与已注入群聊记录），防止重复拉取。</summary>
+    public IReadOnlySet<long> ConsumedMessageIds { get; init; }
 
     /// <summary>占位时的会话版本号，用于防止执行中途清空会话后回写旧上下文。</summary>
     public long SessionVersion { get; init; }

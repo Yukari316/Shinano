@@ -5,13 +5,21 @@ using Shinano.Plugin.Gemini.Api;
 
 namespace Shinano.Plugin.Gemini.Chat;
 
-/// <summary>拼装 Gemini 回复的 Markdown 文档、卡片页脚与纯文本降级文案。</summary>
+/// <summary>拼装 Gemini 回复的 Markdown 文档、卡片页脚与不截断的纯文本分段降级文案。</summary>
 internal static class GeminiReplyFormatter
 {
-    private const int     PLAIN_TEXT_MAX_LENGTH = 1500;
-    private const long    THOUSAND              = 1_000L;
-    private const decimal THOUSAND_DECIMAL      = 1_000m;
-    private const decimal MILLION_DECIMAL       = 1_000_000m;
+    /// <summary>单张卡片的最大高度上限（输出像素）；超出时由宿主分页为多张独立终末地卡片并合并转发。</summary>
+    public const int MAX_SINGLE_IMAGE_HEIGHT = 4000;
+
+    /// <summary>单张卡片的安全体积上限（3 MiB，留出余量避开协议端 5 MiB 上传分块拒收线）。</summary>
+    public const int MAX_SINGLE_IMAGE_BYTES = 3 * 1024 * 1024;
+
+    /// <summary>纯文本降级单段最大字符数；超过时按段落/换行分段并经合并转发完整发送，不截断。</summary>
+    public const int PLAIN_TEXT_CHUNK_LENGTH = 1500;
+
+    private const long    THOUSAND         = 1_000L;
+    private const decimal THOUSAND_DECIMAL = 1_000m;
+    private const decimal MILLION_DECIMAL  = 1_000_000m;
 
     /// <summary>生成用于 <see cref="DocumentCard" /> 的完整 Markdown 文本。</summary>
     public static string BuildMarkdown(GeminiGenerateResponse response, bool includeThoughts, bool enableGoogleSearch)
@@ -106,12 +114,77 @@ internal static class GeminiReplyFormatter
         return $"{millions.ToString("0.#", CultureInfo.InvariantCulture)}M";
     }
 
-    /// <summary>渲染或图片发送失败时的纯文本降级文案。</summary>
-    public static string BuildPlainTextFallback(string markdown, string footerLeft, string footerRight)
+    /// <summary>
+    /// 将完整回复（正文 + 页脚）按自然边界切分为多段纯文本，绝不截断；
+    /// 未超过 <paramref name="maxChunkLength" /> 时返回单段，超过时供调用方通过合并转发完整发送。
+    /// </summary>
+    public static IReadOnlyList<string> SplitPlainTextFallback(
+        string markdown,
+        string footerLeft,
+        string footerRight,
+        int    maxChunkLength = PLAIN_TEXT_CHUNK_LENGTH)
     {
-        string body = markdown.Length > PLAIN_TEXT_MAX_LENGTH
-            ? markdown[..PLAIN_TEXT_MAX_LENGTH].TrimEnd() + "\n……（内容过长，卡片发送失败已截断）"
-            : markdown;
-        return $"{body}\n\n[{footerLeft}] {footerRight}";
+        string normalized = markdown.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Trim();
+        string footer = $"[{footerLeft}] {footerRight}";
+        string fullText = normalized.Length > 0 ? $"{normalized}\n\n{footer}" : footer;
+        int limit = Math.Max(200, maxChunkLength);
+
+        if (fullText.Length <= limit)
+            return [fullText];
+
+        List<string> chunks = [];
+        int offset = 0;
+        while (offset < fullText.Length)
+        {
+            int remaining = fullText.Length - offset;
+            if (remaining <= limit)
+            {
+                string tail = fullText[offset..].Trim();
+                if (tail.Length > 0) chunks.Add(tail);
+                break;
+            }
+
+            int cut = FindTextBreakPosition(fullText, offset, limit);
+            string piece = fullText[offset..cut].Trim();
+            if (piece.Length > 0) chunks.Add(piece);
+
+            offset = cut;
+            while (offset < fullText.Length && fullText[offset] is '\n' or ' ')
+                offset++;
+        }
+
+        return chunks.Count > 0 ? chunks : [fullText];
+    }
+
+    /// <summary>兼容旧单段降级入口（短文本直接返回，长文本拼接完整分段文本）。</summary>
+    internal static string BuildPlainTextFallback(string markdown, string footerLeft, string footerRight) =>
+        string.Join("\n\n", SplitPlainTextFallback(markdown, footerLeft, footerRight));
+
+    private static int FindTextBreakPosition(string text, int offset, int maxLength)
+    {
+        int end = offset + maxLength;
+        int minSearch = offset + maxLength / 2;
+
+        // 1. 优先在段落双换行处分段。
+        int paragraphBreak = text.LastIndexOf("\n\n", end - 1, end - minSearch, StringComparison.Ordinal);
+        if (paragraphBreak > minSearch)
+            return paragraphBreak;
+
+        // 2. 其次在单换行处分段。
+        int lineBreak = text.LastIndexOf('\n', end - 1, end - minSearch);
+        if (lineBreak > minSearch)
+            return lineBreak;
+
+        // 3. 其次在常见句末标点处分段。
+        for (int i = end - 1; i >= minSearch; i--)
+        {
+            if (text[i] is '。' or '！' or '？' or '.' or '!' or '?' or '；' or ';')
+                return i + 1;
+        }
+
+        // 4. 退化硬切时避免拆断 UTF-16 代理对（emoji）。
+        if (end > offset + 1 && char.IsHighSurrogate(text[end - 1]))
+            end--;
+        return end;
     }
 }

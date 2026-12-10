@@ -4,9 +4,11 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
+using Shinano.Framework.Plugins;
 using Shinano.Plugin.Gemini.Api;
 using Shinano.Plugin.Gemini.Chat;
 using Sora.Core.Types;
+using Sora.Entities.Message;
 
 namespace Shinano.Tests.Plugins.Gemini;
 
@@ -535,60 +537,60 @@ public sealed class GeminiPluginTests
         UserId user1 = 20001;
         UserId user2 = 20002;
 
-        // 群内发言者 A 第 1 轮
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease turn1));
+        // 群内个人会话发言者 A 第 1 轮
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease turn1));
         Assert.Equal(1, turn1.TurnNumber);
         Assert.Null(turn1.PreviousInteractionId);
         // 并发请求被拒绝
-        Assert.False(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out _));
+        Assert.False(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 2, ConversationTimeout, out _));
         // 同群不同发言者 B 互不干扰
-        Assert.True(store.TryBeginTurn(groupA, user2, maxTurns: 2, ConversationTimeout, out GeminiTurnLease otherUser));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user2, maxTurns: 2, ConversationTimeout, out GeminiTurnLease otherUser));
         store.AbortTurn(otherUser);
 
         store.CommitTurn(turn1, "v1_turn_1", turnTotalTokens: 1_200);
-        Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
-        Assert.Equal("v1_turn_1", store.GetLastInteractionId(groupA, user1));
-        Assert.Equal(1_200, store.GetCumulativeTotalTokens(groupA, user1));
+        Assert.Equal(1, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal("v1_turn_1", store.GetLastInteractionId(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal(1_200, store.GetCumulativeTotalTokens(AgentSessionKind.GroupPersonal, groupA, user1));
 
         // 普通失败不破坏已有引用、轮数与累计 token
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease failed));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease failed));
         Assert.Equal("v1_turn_1", failed.PreviousInteractionId);
         Assert.Equal(1_200, failed.PreviousTotalTokens);
         store.AbortTurn(failed);
-        Assert.Equal(1, store.GetCompletedTurns(groupA, user1));
-        Assert.Equal("v1_turn_1", store.GetLastInteractionId(groupA, user1));
-        Assert.Equal(1_200, store.GetCumulativeTotalTokens(groupA, user1));
+        Assert.Equal(1, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal("v1_turn_1", store.GetLastInteractionId(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal(1_200, store.GetCumulativeTotalTokens(AgentSessionKind.GroupPersonal, groupA, user1));
 
         // 上游上下文失效（404）清除本地引用并重置轮数与累计 token
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease expired));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease expired));
         store.AbortTurn(expired, invalidateContext: true);
-        Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
-        Assert.Null(store.GetLastInteractionId(groupA, user1));
-        Assert.Equal(0, store.GetCumulativeTotalTokens(groupA, user1));
+        Assert.Equal(0, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Null(store.GetLastInteractionId(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal(0, store.GetCumulativeTotalTokens(AgentSessionKind.GroupPersonal, groupA, user1));
 
         // 重新走完 2 轮上限：第 2 轮继承第 1 轮累计 token，提交达上限后会话随即释放
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh1));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh1));
         Assert.Equal(1, fresh1.TurnNumber);
         Assert.Null(fresh1.PreviousInteractionId);
         Assert.Equal(0, fresh1.PreviousTotalTokens);
         store.CommitTurn(fresh1, "v1_fresh_1", turnTotalTokens: 3_500);
 
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh2));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 2, ConversationTimeout, out GeminiTurnLease fresh2));
         Assert.Equal(2, fresh2.TurnNumber);
         Assert.Equal("v1_fresh_1", fresh2.PreviousInteractionId);
         Assert.Equal(3_500, fresh2.PreviousTotalTokens);
         store.CommitTurn(fresh2, "v1_fresh_2", turnTotalTokens: 4_500);
-        Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
-        Assert.Null(store.GetLastInteractionId(groupA, user1));
-        Assert.Equal(0, store.GetCumulativeTotalTokens(groupA, user1));
+        Assert.Equal(0, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Null(store.GetLastInteractionId(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal(0, store.GetCumulativeTotalTokens(AgentSessionKind.GroupPersonal, groupA, user1));
 
         // 执行中途收到 #新对话 清空时，完成提交不会把旧上下文与累计 token 回写进来
-        Assert.True(store.TryBeginTurn(groupA, user1, maxTurns: 4, ConversationTimeout, out GeminiTurnLease inFlight));
-        store.Clear(groupA, user1);
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, groupA, user1, maxTurns: 4, ConversationTimeout, out GeminiTurnLease inFlight));
+        store.Clear(AgentSessionKind.GroupPersonal, groupA, user1);
         store.CommitTurn(inFlight, "v1_stale_after_clear", turnTotalTokens: 999);
-        Assert.Equal(0, store.GetCompletedTurns(groupA, user1));
-        Assert.Null(store.GetLastInteractionId(groupA, user1));
-        Assert.Equal(0, store.GetCumulativeTotalTokens(groupA, user1));
+        Assert.Equal(0, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Null(store.GetLastInteractionId(AgentSessionKind.GroupPersonal, groupA, user1));
+        Assert.Equal(0, store.GetCumulativeTotalTokens(AgentSessionKind.GroupPersonal, groupA, user1));
     }
 
     [Fact]
@@ -599,25 +601,25 @@ public sealed class GeminiPluginTests
         GroupId group = 10002;
         UserId user = 20003;
 
-        Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn1));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn1));
         store.CommitTurn(turn1, "v1_idle_1", turnTotalTokens: 2_000);
 
         // 闲置 29 分钟后继续提问仍带引用与累计 token，成功回复后累加并重新计时
         time.Advance(TimeSpan.FromMinutes(29));
-        Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn2));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease turn2));
         Assert.Equal(2, turn2.TurnNumber);
         Assert.Equal("v1_idle_1", turn2.PreviousInteractionId);
         Assert.Equal(2_000, turn2.PreviousTotalTokens);
         store.CommitTurn(turn2, "v1_idle_2", turnTotalTokens: 3_000);
-        Assert.Equal(5_000, store.GetCumulativeTotalTokens(group, user));
+        Assert.Equal(5_000, store.GetCumulativeTotalTokens(AgentSessionKind.GroupPersonal, group, user));
 
         time.Advance(TimeSpan.FromMinutes(29));
         Assert.Equal(0, store.PurgeExpired(ConversationTimeout));
-        Assert.Equal(2, store.GetCompletedTurns(group, user));
+        Assert.Equal(2, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, group, user));
 
         // 自上一次回复起闲置满 30 分钟：下一次提问重置上下文与累计 token，后台清理也会释放该会话
         time.Advance(TimeSpan.FromMinutes(1));
-        Assert.True(store.TryBeginTurn(group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease expired));
+        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, group, user, maxTurns: 8, ConversationTimeout, out GeminiTurnLease expired));
         Assert.True(expired.ResetPrevious);
         Assert.Equal(1, expired.TurnNumber);
         Assert.Null(expired.PreviousInteractionId);
@@ -626,7 +628,7 @@ public sealed class GeminiPluginTests
         Assert.Equal(0, store.PurgeExpired(ConversationTimeout));
         store.AbortTurn(expired);
         Assert.Equal(1, store.PurgeExpired(ConversationTimeout));
-        Assert.Equal(0, store.GetCompletedTurns(group, user));
+        Assert.Equal(0, store.GetCompletedTurns(AgentSessionKind.GroupPersonal, group, user));
     }
 
     [Fact]
@@ -687,12 +689,16 @@ public sealed class GeminiPluginTests
     [Fact]
     public void ReplyFormatterAndPrefixMatching_FollowDesignContract()
     {
-        Assert.True(GeminiMessageHandler.TryMatchPrefix("# 你好", "#", out string prompt));
-        Assert.Equal("你好", prompt);
-        Assert.True(GeminiMessageHandler.TryMatchPrefix("#reset", "#", out string resetArg));
-        Assert.True(GeminiMessageHandler.IsResetCommand(resetArg));
-        Assert.True(GeminiMessageHandler.IsResetCommand("新对话"));
-        Assert.False(GeminiMessageHandler.IsResetCommand("新对话 帮我写代码"));
+        GeminiTriggerMatch? parsedPrompt = GeminiTriggerParser.TryParse(new MessageBody("# 你好"), isGroup: true, selfId: 90001, "#");
+        Assert.NotNull(parsedPrompt);
+        Assert.Equal(AgentSessionKind.GroupShared, parsedPrompt.SessionKind);
+        Assert.Equal("你好", parsedPrompt.AfterPrefix);
+
+        GeminiTriggerMatch? parsedReset = GeminiTriggerParser.TryParse(new MessageBody("#reset"), isGroup: true, selfId: 90001, "#");
+        Assert.NotNull(parsedReset);
+        Assert.True(parsedReset.IsResetCommand);
+        Assert.True(GeminiTriggerParser.IsResetCommand("新对话"));
+        Assert.False(GeminiTriggerParser.IsResetCommand("新对话 帮我写代码"));
 
         GeminiGenerateResponse response = new()
         {

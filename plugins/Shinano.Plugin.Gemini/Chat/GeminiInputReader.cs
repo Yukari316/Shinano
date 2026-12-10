@@ -1,6 +1,6 @@
+using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Shinano.Plugin.Gemini.Api;
-using SkiaSharp;
 using Sora.Core.Enums;
 using Sora.Core.Types;
 using Sora.Entities.Events;
@@ -10,20 +10,19 @@ using Sora.Entities.Segments;
 namespace Shinano.Plugin.Gemini.Chat;
 
 /// <summary>
-/// 读取一条 Gemini 提问消息的文本与图片输入（含引用消息中的文字与图片，未内嵌时经 <c>get_message</c> 拉取）。
-/// 单条消息最多 5 张图片，合计不超过 <see cref="GeminiApiClient.MAX_INLINE_MEDIA_BYTES" />；
-/// Gemini 只接受 PNG、JPEG、WEBP、HEIC、HEIF，其他格式（如 QQ 常见的 GIF 表情）取首帧转为 PNG。
+/// 读取一条 Gemini 提问消息的文本与图片输入（含引用消息中的文字、发送者标识与图片，未内嵌时经 <c>get_message</c> 拉取）。
+/// 单条消息最多 5 张图片；允许下载超出 14 MiB 的单张原始图片并交由 <see cref="GeminiImageCompressor" /> 缩放压缩，
+/// 单张下载上限 50 MiB 以防内存滥用。
 /// </summary>
 public sealed class GeminiInputReader : IDisposable
 {
-    /// <summary>单次对话最多附带的图片数。</summary>
+    /// <summary>单次对话最多附带的提问图片数。</summary>
     public const int MAX_IMAGES = 5;
 
-    private const string PNG_MEDIA_TYPE  = "image/png";
-    private const string HEIC_MEDIA_TYPE = "image/heic";
-    private const string HEIF_MEDIA_TYPE = "image/heif";
-    private const int    PNG_QUALITY     = 100;
-    private const int    BUFFER_BYTES    = 81920;
+    /// <summary>单张待压缩图片允许下载的原始字节安全上限（50 MiB）。</summary>
+    public const long MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024;
+
+    private const int BUFFER_BYTES = 81920;
 
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(30);
 
@@ -34,27 +33,29 @@ public sealed class GeminiInputReader : IDisposable
     public GeminiInputReader(ILogger<GeminiInputReader> logger) => _logger = logger;
 
     /// <summary>
-    /// 解析当前消息与可选引用消息中的文字和图片，下载图片并校验张数与体积限制。
+    /// 解析当前消息与可选引用消息中的文字和图片，下载图片并校验张数限制。
+    /// 体积超 14 MiB 时由后续的 <see cref="GeminiImageCompressor" /> 执行缩放压缩。
     /// </summary>
     public async Task<GeminiInputReadResult> ReadAsync(
         MessageReceivedEvent e,
         string               promptAfterPrefix,
-        CancellationToken    cancellationToken)
+        CancellationToken    cancellationToken,
+        Func<long, string?>? resolveMemberName = null)
     {
         List<ImageSegment> imageSegments = [.. e.Message.Body.OfType<ImageSegment>()];
-        string quotedText = string.Empty;
+        string quotedBlock = string.Empty;
 
         if (e.Message.Body.OfType<ReplySegment>().FirstOrDefault() is { } reply)
         {
-            MessageBody? quotedBody = await ResolveQuotedBodyAsync(e, reply);
-            if (quotedBody is not null)
+            QuotedMessageInfo? quoted = await ResolveQuotedAsync(e, reply, resolveMemberName);
+            if (quoted is not null)
             {
-                quotedText = quotedBody.GetText().Trim();
-                imageSegments.AddRange(quotedBody.OfType<ImageSegment>());
+                quotedBlock = quoted.FormattedText;
+                imageSegments.AddRange(quoted.Images);
             }
         }
 
-        string prompt = BuildPromptText(promptAfterPrefix, quotedText);
+        string prompt = BuildPromptText(promptAfterPrefix, quotedBlock);
         if (prompt.Length == 0 && imageSegments.Count == 0)
         {
             return new GeminiInputReadResult
@@ -73,10 +74,9 @@ public sealed class GeminiInputReader : IDisposable
         }
 
         List<GeminiMediaPart> downloaded = new(imageSegments.Count);
-        long remainingBytes = GeminiApiClient.MAX_INLINE_MEDIA_BYTES;
         foreach (ImageSegment segment in imageSegments)
         {
-            (GeminiMediaPart? media, string? error) = await DownloadImageAsync(segment, remainingBytes, cancellationToken);
+            (GeminiMediaPart? media, string? error) = await DownloadImageAsync(segment, MAX_DOWNLOAD_BYTES, cancellationToken);
             if (media is null)
             {
                 return new GeminiInputReadResult
@@ -87,7 +87,6 @@ public sealed class GeminiInputReader : IDisposable
             }
 
             downloaded.Add(media);
-            remainingBytes -= media.Data.Length;
         }
 
         return new GeminiInputReadResult
@@ -101,24 +100,74 @@ public sealed class GeminiInputReader : IDisposable
     /// <inheritdoc />
     public void Dispose() => _http.Dispose();
 
-    private async Task<MessageBody?> ResolveQuotedBodyAsync(MessageReceivedEvent e, ReplySegment reply)
+    /// <summary>兼容旧单元测试入口：转调 <see cref="GeminiImageCompressor.NormalizeImage" />。</summary>
+    internal static GeminiMediaPart? ToSupportedImage(byte[] content, string? declaredMediaType) =>
+        GeminiImageCompressor.NormalizeImage(content, declaredMediaType);
+
+    private async Task<QuotedMessageInfo?> ResolveQuotedAsync(
+        MessageReceivedEvent e,
+        ReplySegment         reply,
+        Func<long, string?>? resolveMemberName)
     {
-        if (reply.Content is { } inlineContent) return inlineContent;
+        MessageBody? quotedBody = reply.Content;
+        long senderId = (long)reply.SenderId;
+        string? senderName = reply.SenderName;
+        long targetId = (long)reply.TargetId;
 
-        long peer = e.Message.SourceType == MessageSourceType.Group ? (long)e.Message.GroupId : (long)e.Message.SenderId;
-        ApiResult<MessageContext> result = await e.Api.GetMessageAsync(e.Message.SourceType, peer, reply.TargetId);
-        if (result is { IsSuccess: true, Data: { } message }) return message.Body;
+        if (quotedBody is null)
+        {
+            long peer = e.Message.SourceType == MessageSourceType.Group ? (long)e.Message.GroupId : (long)e.Message.SenderId;
+            ApiResult<MessageContext> result = await e.Api.GetMessageAsync(e.Message.SourceType, peer, reply.TargetId);
+            if (result is { IsSuccess: true, Data: { } message })
+            {
+                quotedBody = message.Body;
+                if (senderId == 0) senderId = (long)message.SenderId;
+                if (string.IsNullOrWhiteSpace(senderName)) senderName = message.SenderName;
+            }
+            else
+            {
+                _logger.LogWarning("无法读取引用的消息 {MessageId}：{Code} {Message}", reply.TargetId, result.Code, result.Message);
+                return null;
+            }
+        }
 
-        _logger.LogWarning("无法读取引用的消息 {MessageId}：{Code} {Message}", reply.TargetId, result.Code, result.Message);
-        return null;
+        string text = GeminiTriggerParser.FormatBodyTextWithMentions(quotedBody, resolveMemberName);
+        List<ImageSegment> images = [.. quotedBody.OfType<ImageSegment>()];
+        if (text.Length == 0 && images.Count == 0) return null;
+
+        if (string.IsNullOrWhiteSpace(senderName) && senderId > 0)
+            senderName = resolveMemberName?.Invoke(senderId);
+
+        string header = BuildQuoteHeader(targetId, senderId, senderName);
+        string formattedText = text.Length > 0 ? $"{header}\n{text}" : header;
+        return new QuotedMessageInfo
+        {
+            FormattedText = formattedText,
+            Images        = images
+        };
     }
 
-    private static string BuildPromptText(string promptAfterPrefix, string quotedText)
+    private static string BuildQuoteHeader(long messageId, long senderId, string? senderName)
+    {
+        List<string> meta = [];
+        if (messageId > 0) meta.Add(string.Create(CultureInfo.InvariantCulture, $"msg:{messageId}"));
+        if (senderId > 0)
+        {
+            string speaker = !string.IsNullOrWhiteSpace(senderName)
+                ? string.Create(CultureInfo.InvariantCulture, $"{senderName.Trim()}(QQ:{senderId})")
+                : string.Create(CultureInfo.InvariantCulture, $"QQ:{senderId}");
+            meta.Add(speaker);
+        }
+
+        return meta.Count > 0 ? $"[引用消息 {string.Join(" | ", meta)}]" : "[引用消息]";
+    }
+
+    private static string BuildPromptText(string promptAfterPrefix, string quotedBlock)
     {
         string userPrompt = promptAfterPrefix.Trim();
-        if (quotedText.Length == 0) return userPrompt;
-        if (userPrompt.Length == 0) return $"[引用消息]\n{quotedText}";
-        return $"[引用消息]\n{quotedText}\n\n{userPrompt}";
+        if (quotedBlock.Length == 0) return userPrompt;
+        if (userPrompt.Length == 0) return quotedBlock;
+        return $"{quotedBlock}\n\n{userPrompt}";
     }
 
     private async Task<(GeminiMediaPart? Media, string? Error)> DownloadImageAsync(ImageSegment image, long maxBytes, CancellationToken cancellationToken)
@@ -155,14 +204,14 @@ public sealed class GeminiInputReader : IDisposable
 
             if (buffer.Length == 0) return (null, ReplyTexts.IMAGE_DOWNLOAD_FAILED);
 
-            GeminiMediaPart? media = ToSupportedImage(buffer.ToArray(), response.Content.Headers.ContentType?.MediaType);
+            GeminiMediaPart? media = GeminiImageCompressor.NormalizeImage(buffer.ToArray(), response.Content.Headers.ContentType?.MediaType);
             if (media is null)
             {
                 _logger.LogWarning("Gemini 输入图片无法识别或解码：Content-Type {ContentType}", response.Content.Headers.ContentType?.MediaType);
                 return (null, ReplyTexts.IMAGE_DOWNLOAD_FAILED);
             }
 
-            return media.Data.Length > maxBytes ? (null, ReplyTexts.IMAGE_TOO_LARGE) : (media, null);
+            return (media, null);
         }
         // 读响应体时连接中断抛出的 HttpIOException 继承 IOException。
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or IOException && !cancellationToken.IsCancellationRequested)
@@ -172,38 +221,11 @@ public sealed class GeminiInputReader : IDisposable
         }
     }
 
-    /// <summary>
-    /// 按文件内容识别图片格式：Gemini 支持的格式原样返回，其他可解码的格式取首帧转为 PNG，无法识别时返回 null。
-    /// SkiaSharp 通常不带 HEIF 解码器，无法识别时信任响应头声明的 HEIC/HEIF。
-    /// </summary>
-    internal static GeminiMediaPart? ToSupportedImage(byte[] content, string? declaredMediaType)
+    private sealed class QuotedMessageInfo
     {
-        using SKData data = SKData.CreateCopy(content);
-        using SKCodec? codec = SKCodec.Create(data);
-        string? declared = declaredMediaType?.ToLowerInvariant();
-        string? supported = codec?.EncodedFormat switch
-        {
-            SKEncodedImageFormat.Png  => PNG_MEDIA_TYPE,
-            SKEncodedImageFormat.Jpeg => "image/jpeg",
-            SKEncodedImageFormat.Webp => "image/webp",
-            SKEncodedImageFormat.Heif => HEIF_MEDIA_TYPE,
-            null                      => declared is HEIC_MEDIA_TYPE or HEIF_MEDIA_TYPE ? declared : null,
-            _                         => null
-        };
-        if (supported is not null) return Media(supported, content);
-        if (codec is null) return null;
-
-        using SKBitmap? frame = SKBitmap.Decode(codec);
-        using SKData? png = frame?.Encode(SKEncodedImageFormat.Png, PNG_QUALITY);
-        return png is null ? null : Media(PNG_MEDIA_TYPE, png.ToArray());
+        public required string             FormattedText { get; init; }
+        public required List<ImageSegment> Images        { get; init; }
     }
-
-    private static GeminiMediaPart Media(string mediaType, byte[] data) =>
-        new()
-        {
-            MediaType = mediaType,
-            Data      = data
-        };
 }
 
 /// <summary>输入读取状态。</summary>

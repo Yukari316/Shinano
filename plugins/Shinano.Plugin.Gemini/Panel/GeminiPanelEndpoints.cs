@@ -233,6 +233,80 @@ internal static class GeminiPanelEndpoints
         };
     }
 
+    /// <summary>查询当前 Agent 工具总开关、已启用工具列表与可添加工具列表。</summary>
+    internal static IResult GetTools(GeminiToolSettingsStore toolSettings, IPluginAgentTools agentTools) =>
+        Results.Ok(BuildToolsView(toolSettings, agentTools));
+
+    /// <summary>保存 Tool Call 总开关并立即生效。</summary>
+    internal static async Task<IResult> SaveToolCallEnabledAsync(
+        GeminiToolSettingsStore    toolSettings,
+        IPluginAgentTools          agentTools,
+        GeminiToolCallToggleUpdate update)
+    {
+        await toolSettings.SetToolCallEnabledAsync(update.Enabled);
+        return Results.Ok(BuildToolsView(toolSettings, agentTools));
+    }
+
+    /// <summary>添加或移除单个 Agent 工具并立即生效。</summary>
+    internal static async Task<IResult> SaveToolItemAsync(
+        GeminiToolSettingsStore toolSettings,
+        IPluginAgentTools       agentTools,
+        string                  toolName,
+        GeminiToolItemUpdate    update)
+    {
+        string normalized = toolName.Trim();
+        IReadOnlyList<RegisteredAgentTool> registered = agentTools.GetRegisteredTools();
+        if (!registered.Any(item => string.Equals(item.Definition.Name, normalized, StringComparison.Ordinal)))
+            return Results.NotFound(new { error = $"未找到 Agent 工具 {normalized}" });
+
+        await toolSettings.SetToolEnabledAsync(normalized, update.Enabled);
+        return Results.Ok(BuildToolsView(toolSettings, agentTools));
+    }
+
+    internal static GeminiToolsView BuildToolsView(GeminiToolSettingsStore toolSettings, IPluginAgentTools agentTools)
+    {
+        IReadOnlyList<RegisteredAgentTool> registered = agentTools.GetRegisteredTools();
+        List<GeminiAgentToolView> enabled = [];
+        List<GeminiAgentToolView> availableToAdd = [];
+
+        foreach (RegisteredAgentTool item in registered.OrderBy(t => t.PluginName, StringComparer.CurrentCulture)
+                                                       .ThenBy(t => t.Definition.DisplayName, StringComparer.CurrentCulture))
+        {
+            GeminiAgentToolView view = new()
+            {
+                Name            = item.Definition.Name,
+                DisplayName     = item.Definition.DisplayName,
+                Description     = item.Definition.Description,
+                PluginId        = item.PluginId,
+                PluginName      = item.PluginName,
+                PluginEnabled   = item.PluginEnabled,
+                IsReadOnly      = item.Definition.IsReadOnly,
+                AllowedSessions = FormatAllowedSessions(item.Definition.AllowedSessions)
+            };
+
+            if (toolSettings.IsToolEnabled(item.Definition.Name, item.Definition.IsReadOnly))
+                enabled.Add(view);
+            else
+                availableToAdd.Add(view);
+        }
+
+        return new GeminiToolsView
+        {
+            ToolCallEnabled = toolSettings.ToolCallEnabled,
+            EnabledTools    = enabled,
+            AvailableToAdd  = availableToAdd
+        };
+    }
+
+    private static string[] FormatAllowedSessions(AgentSessionKind sessions)
+    {
+        List<string> labels = [];
+        if (sessions.HasFlag(AgentSessionKind.GroupShared)) labels.Add("groupShared");
+        if (sessions.HasFlag(AgentSessionKind.GroupPersonal)) labels.Add("groupPersonal");
+        if (sessions.HasFlag(AgentSessionKind.Private)) labels.Add("private");
+        return [.. labels];
+    }
+
     private static GeminiScopeKind? ParseKind(string kind) =>
         kind switch
         {

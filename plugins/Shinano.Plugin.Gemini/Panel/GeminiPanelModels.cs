@@ -161,3 +161,58 @@ public sealed class GeminiDailyUsageView
     /// <summary>当日汇总指标。</summary>
     public required GeminiUsageMetricsView Metrics { get; init; }
 }
+
+/// <summary>管理面板展示的 Gemini Agent 工具配置视图。</summary>
+public sealed class GeminiToolsView
+{
+    /// <summary>Tool Call 总开关是否开启。</summary>
+    public required bool ToolCallEnabled { get; init; }
+
+    /// <summary>当前在 Gemini 中已启用的工具列表（含所属插件已停用的条目）。</summary>
+    public required IReadOnlyList<GeminiAgentToolView> EnabledTools { get; init; }
+
+    /// <summary>可添加到 Gemini 的其他已登记工具列表。</summary>
+    public required IReadOnlyList<GeminiAgentToolView> AvailableToAdd { get; init; }
+}
+
+/// <summary>单个 Agent 工具的面板视图。</summary>
+public sealed class GeminiAgentToolView
+{
+    /// <summary>工具唯一名称。</summary>
+    public required string Name { get; init; }
+
+    /// <summary>中文显示名。</summary>
+    public required string DisplayName { get; init; }
+
+    /// <summary>功能说明。</summary>
+    public required string Description { get; init; }
+
+    /// <summary>所属插件 ID。</summary>
+    public required string PluginId { get; init; }
+
+    /// <summary>所属插件名称。</summary>
+    public required string PluginName { get; init; }
+
+    /// <summary>所属插件当前是否处于启用状态。</summary>
+    public required bool PluginEnabled { get; init; }
+
+    /// <summary>是否为只读工具；false 表示可能产生外部副作用。</summary>
+    public required bool IsReadOnly { get; init; }
+
+    /// <summary>适用会话范围标识（<c>groupShared</c>、<c>groupPersonal</c>、<c>private</c>）。</summary>
+    public required string[] AllowedSessions { get; init; }
+}
+
+/// <summary>切换 Tool Call 总开关的请求体。</summary>
+public sealed class GeminiToolCallToggleUpdate
+{
+    /// <summary>是否开启总开关。</summary>
+    public bool Enabled { get; init; }
+}
+
+/// <summary>添加或移除单个 Agent 工具的请求体。</summary>
+public sealed class GeminiToolItemUpdate
+{
+    /// <summary>是否启用该工具。</summary>
+    public bool Enabled { get; init; }
+}
