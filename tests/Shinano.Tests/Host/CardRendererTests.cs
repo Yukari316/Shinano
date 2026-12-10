@@ -424,6 +424,67 @@ public sealed class CardRendererTests
     }
 
     [Fact]
+    public void RenderDocument_PaginatesLongMarkdownWithCompleteEndfieldFrameOnEveryPage()
+    {
+        // 短文档开启分页上限时保持单页，Pages 仅 1 张且与 Image 相同。
+        RenderedDocument single = TestRendering.Images.RenderDocument(new DocumentCard
+        {
+            Markdown      = "# 短文档\n\n只有一小段内容。",
+            Note          = "gemini-4-hydrogen · high",
+            FooterRight   = "[1/10]",
+            MaxPageHeight = 1600,
+            MaxPageBytes  = 3 * 1024 * 1024
+        });
+        Assert.Single(single.Pages);
+        Assert.Same(single.Image, single.Pages[0]);
+
+        // 构造足够长的多章节 Markdown（含代码块），触发 3 页以上分页。
+        string section = "## 章节标题\n\n这是一段用于测试终末地卡片分页渲染的正文内容，需要确保每一页都独立拥有顶部墨条、信号黄斜楔、四角取景角白色面板和页脚。\n\n```csharp\npublic static int Add(int a, int b) => a + b;\n```\n\n";
+        string longMarkdown = string.Concat(Enumerable.Repeat(section, 10));
+        const int MAX_PAGE_HEIGHT = 1600;
+        RenderedDocument paginated = TestRendering.Images.RenderDocument(new DocumentCard
+        {
+            Markdown      = longMarkdown,
+            Note          = "gemini-4-hydrogen · high",
+            FooterRight   = "[2/10]",
+            MaxPageHeight = MAX_PAGE_HEIGHT,
+            MaxPageBytes  = 3 * 1024 * 1024
+        });
+
+        Assert.True(paginated.Pages.Count >= 3);
+        Assert.Same(paginated.Image, paginated.Pages[0]);
+
+        float scale = TestRendering.WIDTH / CardCanvas.WIDTH;
+        int topBarY = (int)(DocumentRenderer.TOP_BAR * scale / 2f);
+        int edgeY = (int)((DocumentRenderer.TOP_BAR + 3f) * scale);
+        int panelCenterX = TestRendering.WIDTH / 2;
+        int panelTopY = (int)((DocumentRenderer.TOP_BAR + DocumentRenderer.PANEL_GAP + 6f) * scale);
+
+        foreach (byte[] page in paginated.Pages)
+        {
+            using SKBitmap bitmap = Decode(page);
+            Assert.Equal(TestRendering.WIDTH, bitmap.Width);
+            Assert.True(bitmap.Height <= MAX_PAGE_HEIGHT);
+            Assert.True(page.Length <= 3 * 1024 * 1024);
+
+            // 每页顶部必须有完整终末地墨条、左侧信号黄斜楔以及白色面板顶边与底部凹陷留白。
+            AssertColorClose(CardPalette.Ink, bitmap.GetPixel(panelCenterX, topBarY));
+            AssertColorClose(CardPalette.Signal, bitmap.GetPixel(40, edgeY));
+            AssertColorClose(CardPalette.Paper, bitmap.GetPixel(panelCenterX, panelTopY));
+            AssertColorClose(CardPalette.Sunken, bitmap.GetPixel(10, bitmap.Height - 4));
+        }
+    }
+
+    private static void AssertColorClose(SKColor expected, SKColor actual)
+    {
+        Assert.True(
+            Math.Abs(expected.Red - actual.Red) <= 8
+            && Math.Abs(expected.Green - actual.Green) <= 8
+            && Math.Abs(expected.Blue - actual.Blue) <= 8,
+            $"预期颜色 {expected}，实际像素 {actual}");
+    }
+
+    [Fact]
     public void RenderDocument_KeepsDisplayFormulasInHeadingsAndTableCells()
     {
         // 标题与表格单元格无法单独成块，其中的 $$...$$ 就地按行内公式排版，不能被丢弃。

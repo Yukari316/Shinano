@@ -244,15 +244,33 @@ internal sealed class CardCanvas
         (SKPicture picture, float height) = Record(Fonts, content);
         using (picture)
         {
-            SKRect rect = new(PANEL_MARGIN, top + gap, WIDTH - PANEL_MARGIN, top + gap + paddingY * 2 + height);
-            Fill(rect, CardPalette.Paper);
-            Brackets(rect);
-            Canvas.Save();
-            Canvas.Translate(0, rect.Top + paddingY);
-            Canvas.DrawPicture(picture);
-            Canvas.Restore();
-            return rect.Bottom;
+            return PanelSlice(top, picture, 0, height, paddingY, gap);
         }
+    }
+
+    /// <summary>
+    /// 在 <paramref name="top" /> 之后留出间距，画一块带四角取景角的白色面板，并矢量回放已录制内容在
+    /// <c>[<paramref name="sliceTop" />, <paramref name="sliceBottom" />]</c> 区间的纵向切片。
+    /// </summary>
+    /// <returns>面板底边。</returns>
+    public float PanelSlice(
+        float     top,
+        SKPicture picture,
+        float     sliceTop,
+        float     sliceBottom,
+        float     paddingY = PANEL_PADDING_Y,
+        float     gap      = PANEL_GAP)
+    {
+        float sliceHeight = Math.Max(1f, sliceBottom - sliceTop);
+        SKRect rect = new(PANEL_MARGIN, top + gap, WIDTH - PANEL_MARGIN, top + gap + paddingY * 2 + sliceHeight);
+        Fill(rect, CardPalette.Paper);
+        Brackets(rect);
+        Canvas.Save();
+        Canvas.ClipRect(new SKRect(PANEL_MARGIN, rect.Top + paddingY, WIDTH - PANEL_MARGIN, rect.Bottom - paddingY));
+        Canvas.Translate(0, rect.Top + paddingY - sliceTop);
+        Canvas.DrawPicture(picture);
+        Canvas.Restore();
+        return rect.Bottom;
     }
 
     /// <summary>

@@ -25,6 +25,12 @@ public sealed class DocumentCard
 
     /// <summary>页脚右侧的自定义文字；为 null 时不显示。</summary>
     public string? FooterRight { get; init; }
+
+    /// <summary>可选：单页输出图片的最大高度（输出像素）；超出时自动拆分为多张独立终末地卡片页。为 null 时不分页。</summary>
+    public int? MaxPageHeight { get; init; }
+
+    /// <summary>可选：单页输出图片的最大字节数；超出时自动拆分为多张独立卡片页或在单片仍超限时降为高质量 JPEG。为 null 时不限。</summary>
+    public int? MaxPageBytes { get; init; }
 }
 
 /// <summary>文档中图片的处理方式。</summary>
@@ -40,8 +46,11 @@ public enum DocumentImageMode
 /// <summary>文档卡片的渲染结果。</summary>
 public sealed class RenderedDocument
 {
-    /// <summary>文档图（PNG）。</summary>
+    /// <summary>文档图（未分页时为整图，分页时为第 1 页）。</summary>
     public required byte[] Image { get; init; }
+
+    /// <summary>按页序排列的全部独立文档卡片图片；未分页时仅含 <see cref="Image" /> 一项。</summary>
+    public IReadOnlyList<byte[]> Pages { get; init; } = [];
 
     /// <summary>
     /// <see cref="DocumentImageMode.Separate" /> 时按「图 n」顺序返回的原始图片数据，由调用方随文档图之后发送；

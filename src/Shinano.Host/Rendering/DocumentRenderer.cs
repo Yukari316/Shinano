@@ -4,6 +4,7 @@ using Markdig.Extensions.Tables;
 using Markdig.Extensions.TaskLists;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
+using Shinano.Framework.Plugins;
 using Shinano.Framework.Rendering;
 using SkiaSharp;
 
@@ -15,10 +16,10 @@ namespace Shinano.Host.Rendering;
 /// </summary>
 internal sealed class DocumentRenderer
 {
-    private const float  TOP_BAR          = 8;
-    private const float  PANEL_PADDING_X  = 28;
-    private const float  PANEL_PADDING_Y  = 22;
-    private const float  PANEL_GAP        = 20;
+    internal const float TOP_BAR         = 8;
+    internal const float PANEL_PADDING_X = 28;
+    internal const float PANEL_PADDING_Y = 22;
+    internal const float PANEL_GAP       = 20;
     private const float  BODY_SIZE        = 17;
     private const float  BODY_LEADING     = 1.75f;
     private const float  HEADING_LEADING  = 1.4f;
@@ -91,26 +92,48 @@ internal sealed class DocumentRenderer
         _scale       = scale;
     }
 
-    private static float ContentLeft => CardCanvas.PANEL_MARGIN + PANEL_PADDING_X;
+    internal static float ContentLeft => CardCanvas.PANEL_MARGIN + PANEL_PADDING_X;
 
-    private static float ContentRight => CardCanvas.WIDTH - CardCanvas.PANEL_MARGIN - PANEL_PADDING_X;
+    internal static float ContentRight => CardCanvas.WIDTH - CardCanvas.PANEL_MARGIN - PANEL_PADDING_X;
 
-    /// <summary>绘制整张文档，返回卡片底边。</summary>
-    public float Draw(CardCanvas canvas)
+    /// <summary>仅录制 Markdown 正文内容区为矢量 <see cref="SKPicture" />，供单页或分页终末地卡片复用。</summary>
+    public (SKPicture Picture, float Height) RecordContent(IPluginFonts fonts)
     {
         try
         {
             MarkdownDocument document = DocumentMarkdownPipeline.Parse(_card.Markdown);
-            canvas.Fill(new SKRect(0, 0, CardCanvas.WIDTH, TOP_BAR), CardPalette.Ink);
-            canvas.Edge(TOP_BAR);
-            float bottom = canvas.Panel(TOP_BAR, panel => Blocks(panel, document, ContentLeft, ContentRight, 0, 0), PANEL_PADDING_Y, PANEL_GAP);
-            return canvas.Footer(bottom, _card.Note, _card.FooterRight);
+            return CardCanvas.Record(fonts, panel => Blocks(panel, document, ContentLeft, ContentRight, 0, 0));
         }
         finally
         {
             foreach (SKImage? image in _images.Values) image?.Dispose();
             foreach (RenderedMathFormula formula in _formulas) formula.Dispose();
         }
+    }
+
+    /// <summary>绘制整张文档，返回卡片底边。</summary>
+    public float Draw(CardCanvas canvas)
+    {
+        (SKPicture content, float contentHeight) = RecordContent(canvas.Fonts);
+        using (content)
+        {
+            return DrawPage(canvas, content, 0, contentHeight, _card.Note, _card.FooterRight);
+        }
+    }
+
+    /// <summary>用完整终末地外框（顶条、信号黄斜楔、四角取景角白色面板与页脚）绘制已录制正文的一页切片。</summary>
+    public static float DrawPage(
+        CardCanvas canvas,
+        SKPicture  content,
+        float      sliceTop,
+        float      sliceBottom,
+        string?    note,
+        string?    footerRight)
+    {
+        canvas.Fill(new SKRect(0, 0, CardCanvas.WIDTH, TOP_BAR), CardPalette.Ink);
+        canvas.Edge(TOP_BAR);
+        float bottom = canvas.PanelSlice(TOP_BAR, content, sliceTop, sliceBottom, PANEL_PADDING_Y, PANEL_GAP);
+        return canvas.Footer(bottom, note, footerRight);
     }
 
     private float Blocks(CardCanvas canvas, ContainerBlock container, float left, float right, float top, int depth, float gap = BLOCK_GAP)

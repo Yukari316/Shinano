@@ -18,8 +18,20 @@ public sealed class CardRenderer : IPluginImages
     private const string LABEL_LIST        = "LIST";
     private const string LABEL_RANKING     = "RANKING";
     private const string LABEL_STATUS      = "STATUS";
-    private const int    PNG_QUALITY       = 100;
-    private const float  DOT_SPACING       = 6;
+    private const int    PNG_QUALITY                = 100;
+    private const int    JPEG_HIGH_QUALITY          = 92;
+    private const int    JPEG_MEDIUM_QUALITY        = 80;
+    private const float  DOCUMENT_CHROME_HEIGHT     = 130f;
+    private const float  MIN_PAGE_CONTENT_LOGICAL   = 360f;
+    private const float  CUT_SEARCH_WINDOW_LOGICAL  = 260f;
+    private const float  ORPHAN_TAIL_LOGICAL        = 220f;
+    private const float  TARGET_HEIGHT_FILL_RATIO   = 0.90f;
+    private const double TARGET_BYTES_FILL_RATIO    = 0.75;
+    private const int    CUT_COLOR_TOLERANCE        = 18;
+    private const int    MIN_PAPER_BLANK_LOGICAL    = 4;
+    private const int    INNER_CUT_LEFT_INSET       = 24;
+    private const int    INNER_CUT_RIGHT_INSET      = 12;
+    private const float  DOT_SPACING                = 6;
     private const float  DOT_RADIUS        = 1;
     private const float  INDEX_WIDTH       = 36;
     private const float  INDEX_GAP         = 12;
@@ -139,12 +151,65 @@ public sealed class CardRenderer : IPluginImages
     public RenderedDocument RenderDocument(DocumentCard card)
     {
         List<byte[]> attachments = [];
-        byte[] image = Render(canvas => new DocumentRenderer(card, attachments, _scale).Draw(canvas));
-        return new RenderedDocument
+        DocumentRenderer renderer = new(card, attachments, _scale);
+        (SKPicture content, float contentHeight) = renderer.RecordContent(_fonts);
+        using (content)
         {
-            Image       = image,
-            Attachments = attachments
-        };
+            bool paginate = card.MaxPageHeight is > 0 || card.MaxPageBytes is > 0;
+            int maxPageHeight = card.MaxPageHeight is > 0 ? card.MaxPageHeight.Value : int.MaxValue;
+            int maxPageBytes = card.MaxPageBytes is > 0 ? card.MaxPageBytes.Value : int.MaxValue;
+
+            // 先评估单页高度；未超高度上限时直接渲染整图，且仅当体积也达标时直接返回单片。
+            float estimatedSinglePixels = (contentHeight + DOCUMENT_CHROME_HEIGHT) * _scale;
+            byte[]? singleImage = null;
+            if (!paginate || estimatedSinglePixels <= maxPageHeight)
+            {
+                singleImage = Render(canvas => DocumentRenderer.DrawPage(canvas, content, 0, contentHeight, card.Note, card.FooterRight));
+                if (!paginate || singleImage.Length <= maxPageBytes)
+                {
+                    return new RenderedDocument
+                    {
+                        Image       = singleImage,
+                        Pages       = [singleImage],
+                        Attachments = attachments
+                    };
+                }
+            }
+
+            // 超出单页高度或字节上限：按正文行间空白带切为多页，每页独立绘制完整终末地边框与页码页脚。
+            float maxContentLogical = card.MaxPageHeight is > 0
+                ? Math.Max(MIN_PAGE_CONTENT_LOGICAL, card.MaxPageHeight.Value / _scale - DOCUMENT_CHROME_HEIGHT)
+                : Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / 2f);
+            float targetContentLogical = Math.Max(MIN_PAGE_CONTENT_LOGICAL, maxContentLogical * TARGET_HEIGHT_FILL_RATIO);
+            if (singleImage is not null && singleImage.Length > maxPageBytes)
+            {
+                int estimatedPages = Math.Max(2, (int)Math.Ceiling(singleImage.Length / (maxPageBytes * TARGET_BYTES_FILL_RATIO)));
+                targetContentLogical = Math.Min(targetContentLogical, Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / estimatedPages));
+            }
+
+            IReadOnlyList<(float Top, float Bottom)> ranges = ComputeDocumentPageRanges(content, contentHeight, maxContentLogical, targetContentLogical);
+            List<byte[]> pages = new(ranges.Count);
+            for (int i = 0; i < ranges.Count; i++)
+            {
+                (float sliceTop, float sliceBottom) = ranges[i];
+                // 保持页码标记纯 ASCII，使页脚延续终末地英文字体小字样式。
+                string pageTag = $"[P{i + 1}/{ranges.Count}]";
+                string pageFooterRight = string.IsNullOrWhiteSpace(card.FooterRight)
+                    ? pageTag
+                    : $"{card.FooterRight} {pageTag}";
+                byte[] pageBytes = Render(
+                    canvas => DocumentRenderer.DrawPage(canvas, content, sliceTop, sliceBottom, card.Note, pageFooterRight),
+                    card.MaxPageBytes);
+                pages.Add(pageBytes);
+            }
+
+            return new RenderedDocument
+            {
+                Image       = pages[0],
+                Pages       = pages,
+                Attachments = attachments
+            };
+        }
     }
 
     /// <inheritdoc />
@@ -167,7 +232,7 @@ public sealed class CardRenderer : IPluginImages
     }
 
     // 先在 720 宽的逻辑版面上录制以得到高度，再铺底色与点阵并按输出宽度缩放回放。
-    private byte[] Render(Func<CardCanvas, float> draw)
+    private byte[] Render(Func<CardCanvas, float> draw, int? maxBytes = null)
     {
         (SKPicture picture, float height) = CardCanvas.Record(_fonts, draw);
         using (picture)
@@ -181,8 +246,166 @@ public sealed class CardRenderer : IPluginImages
             canvas.DrawPicture(picture);
             using SKImage image = surface.Snapshot();
             using SKData data = image.Encode(SKEncodedImageFormat.Png, PNG_QUALITY);
-            return data.ToArray();
+            byte[] pngBytes = data.ToArray();
+            if (maxBytes is null || pngBytes.Length <= maxBytes.Value)
+                return pngBytes;
+
+            using SKData? highJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_HIGH_QUALITY);
+            byte[] highBytes = highJpeg?.ToArray() ?? [];
+            if (highBytes.Length > 0 && highBytes.Length <= maxBytes.Value)
+                return highBytes;
+
+            using SKData? medJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_MEDIUM_QUALITY);
+            byte[] medBytes = medJpeg?.ToArray() ?? [];
+            return medBytes.Length > 0 ? medBytes : (highBytes.Length > 0 ? highBytes : pngBytes);
         }
+    }
+
+    private static IReadOnlyList<(float Top, float Bottom)> ComputeDocumentPageRanges(
+        SKPicture content,
+        float     contentHeight,
+        float     maxContentLogical,
+        float     targetContentLogical)
+    {
+        List<(float Top, float Bottom)> ranges = [];
+        float top = 0f;
+        while (top < contentHeight)
+        {
+            float remaining = contentHeight - top;
+            if (remaining <= maxContentLogical && remaining <= targetContentLogical + ORPHAN_TAIL_LOGICAL)
+            {
+                ranges.Add((top, contentHeight));
+                break;
+            }
+
+            float desiredBottom = Math.Min(contentHeight, top + targetContentLogical);
+            float cutY = FindLogicalCutY(content, top, desiredBottom, contentHeight);
+            if (cutY <= top + 1f) cutY = desiredBottom;
+            ranges.Add((top, cutY));
+            top = cutY;
+        }
+
+        return ranges;
+    }
+
+    // 仅光栅化目标切点上方窄带（720 × ~260 逻辑像素）：优先在完整纸白块间留白处切页（避免劈开代码块/引用块），
+    // 仅当单个大块跨满整个搜索窗口时退回该块内部行间空白带。
+    private static float FindLogicalCutY(SKPicture content, float top, float desiredBottom, float contentHeight)
+    {
+        int minY = (int)MathF.Floor(Math.Max(top + MIN_PAGE_CONTENT_LOGICAL * 0.5f, desiredBottom - CUT_SEARCH_WINDOW_LOGICAL));
+        int maxY = (int)MathF.Ceiling(Math.Min(contentHeight - 1f, desiredBottom));
+        int windowHeight = maxY - minY + 1;
+        if (windowHeight <= 2) return desiredBottom;
+
+        int width = (int)CardCanvas.WIDTH;
+        using SKBitmap strip = new(width, windowHeight, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using (SKCanvas stripCanvas = new(strip))
+        {
+            stripCanvas.Clear(CardPalette.Paper);
+            stripCanvas.Translate(0, -minY);
+            stripCanvas.DrawPicture(content);
+        }
+
+        int fullLeft = Math.Clamp((int)DocumentRenderer.ContentLeft, 0, width - 2);
+        int fullRight = Math.Clamp((int)DocumentRenderer.ContentRight, fullLeft + 1, width);
+        int innerLeft = Math.Clamp((int)DocumentRenderer.ContentLeft + INNER_CUT_LEFT_INSET, 0, width - 2);
+        int innerRight = Math.Clamp((int)DocumentRenderer.ContentRight - INNER_CUT_RIGHT_INSET, innerLeft + 1, width);
+
+        int bestPaperMid = -1;
+        int bestPaperLen = 0;
+        int paperRunStart = -1;
+
+        int bestInnerMid = -1;
+        int bestInnerLen = 0;
+        int innerRunStart = -1;
+
+        int minInk = int.MaxValue;
+        int minInkRow = windowHeight - 1;
+
+        for (int row = 0; row < windowHeight; row++)
+        {
+            bool isPaperRow = IsUniformColorRow(strip, row, fullLeft, fullRight, CardPalette.Paper);
+            if (isPaperRow)
+            {
+                if (paperRunStart < 0) paperRunStart = row;
+            }
+            else if (paperRunStart >= 0)
+            {
+                UpdateBestRun(paperRunStart, row, ref bestPaperLen, ref bestPaperMid);
+                paperRunStart = -1;
+            }
+
+            int innerInk = CountStripRowInk(strip, row, innerLeft, innerRight);
+            if (innerInk == 0)
+            {
+                if (innerRunStart < 0) innerRunStart = row;
+            }
+            else if (innerRunStart >= 0)
+            {
+                UpdateBestRun(innerRunStart, row, ref bestInnerLen, ref bestInnerMid);
+                innerRunStart = -1;
+            }
+
+            if (innerInk <= minInk)
+            {
+                minInk    = innerInk;
+                minInkRow = row;
+            }
+        }
+
+        if (paperRunStart >= 0) UpdateBestRun(paperRunStart, windowHeight, ref bestPaperLen, ref bestPaperMid);
+        if (innerRunStart >= 0) UpdateBestRun(innerRunStart, windowHeight, ref bestInnerLen, ref bestInnerMid);
+
+        int chosenRow = bestPaperMid >= 0 && bestPaperLen >= MIN_PAPER_BLANK_LOGICAL
+            ? bestPaperMid
+            : bestInnerMid >= 0
+                ? bestInnerMid
+                : minInkRow;
+        return Math.Clamp(minY + chosenRow, top + 1f, contentHeight);
+    }
+
+    private static void UpdateBestRun(int runStart, int runEnd, ref int bestLen, ref int bestMid)
+    {
+        int len = runEnd - runStart;
+        if (len >= bestLen)
+        {
+            bestLen = len;
+            bestMid = runStart + len / 2;
+        }
+    }
+
+    private static bool IsUniformColorRow(SKBitmap strip, int row, int xStart, int xEnd, SKColor expected)
+    {
+        for (int x = xStart; x < xEnd; x += 2)
+        {
+            SKColor pixel = strip.GetPixel(x, row);
+            if (Math.Abs(pixel.Red - expected.Red) > CUT_COLOR_TOLERANCE
+                || Math.Abs(pixel.Green - expected.Green) > CUT_COLOR_TOLERANCE
+                || Math.Abs(pixel.Blue - expected.Blue) > CUT_COLOR_TOLERANCE)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int CountStripRowInk(SKBitmap strip, int row, int xStart, int xEnd)
+    {
+        SKColor baseline = strip.GetPixel(xStart, row);
+        int ink = 0;
+        for (int x = xStart + 2; x < xEnd; x += 2)
+        {
+            SKColor pixel = strip.GetPixel(x, row);
+            if (Math.Abs(pixel.Red - baseline.Red) > CUT_COLOR_TOLERANCE
+                || Math.Abs(pixel.Green - baseline.Green) > CUT_COLOR_TOLERANCE
+                || Math.Abs(pixel.Blue - baseline.Blue) > CUT_COLOR_TOLERANCE)
+            {
+                ink++;
+            }
+        }
+
+        return ink;
     }
 
     private static SKPaint DotPaint()
