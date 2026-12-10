@@ -45,7 +45,9 @@ public static class ChatMessageTable
              ) partition by range (sent_at);
              create index if not exists ix_{TABLE_NAME}_archive_pending
                  on {schema}.{TABLE_NAME} (sent_at)
-                 where archive_flags in ({PENDING_ONLY}, {PENDING_WITH_MISSING})
+                 where archive_flags in ({PENDING_ONLY}, {PENDING_WITH_MISSING});
+             create index if not exists ix_{TABLE_NAME}_conversation_sent_at
+                 on {schema}.{TABLE_NAME} (conversation_type, conversation_id, sent_at desc, id desc)
              """,
             connection);
         await command.ExecuteNonQueryAsync(cancellationToken);

@@ -643,6 +643,10 @@ public sealed class Nb2BridgeTests
 
         public IPluginNotices Notices => _notices ?? throw new NotSupportedException();
 
+        public IPluginChatArchive ChatArchive => throw new NotSupportedException();
+
+        public IPluginAgentTools AgentTools => throw new NotSupportedException();
+
         public IPluginConfig<T> Config<T>() where T : class, new() => new DefaultConfig<T>();
 
         public IPluginSecrets<T> Secrets<T>() where T : class, new() => throw new NotSupportedException();

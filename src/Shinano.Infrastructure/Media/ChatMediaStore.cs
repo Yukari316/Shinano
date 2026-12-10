@@ -86,6 +86,17 @@ public sealed class ChatMediaStore
         return stored.Id;
     }
 
+    /// <summary>按聊天媒体 ID 读取对象流；记录或对象不存在时返回 null。调用方负责释放返回的流。</summary>
+    public async Task<StoredObject?> OpenReadAsync(long mediaId, CancellationToken cancellationToken)
+    {
+        ChatMediaObjectRecord? record = await Db.Queryable<ChatMediaObjectRecord>()
+                                                .Where(item => item.Id == mediaId)
+                                                .FirstAsync(cancellationToken);
+        if (record is null) return null;
+
+        return await _storage.OpenReadAsync(_bucket, record.ObjectKey, cancellationToken);
+    }
+
     /// <summary>
     /// 删除 <paramref name="cutoff" /> 之前最后被引用的聊天媒体，分批执行直到没有过期项。先删除对象，只删除对象已删除的记录；
     /// 对象删除失败（如 RustFS 离线）时本轮中止，其余记录保留到下一轮，不会留下没有记录的对象。

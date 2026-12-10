@@ -312,6 +312,10 @@ public sealed class BilibiliTests
 
         public IPluginNotices Notices => throw new NotSupportedException();
 
+        public IPluginChatArchive ChatArchive => throw new NotSupportedException();
+
+        public IPluginAgentTools AgentTools => throw new NotSupportedException();
+
         public IPluginConfig<T> Config<T>() where T : class, new() =>
             new FixedConfig<T>
             {

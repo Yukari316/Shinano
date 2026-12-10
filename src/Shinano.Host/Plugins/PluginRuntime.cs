@@ -45,6 +45,7 @@ public sealed class PluginRuntime : IDisposable
     private readonly BrowserService         _browser;
     private readonly FfmpegService          _ffmpeg;
     private readonly SuperUserNotifier      _notices;
+    private readonly HostAgentToolRegistry  _agentTools = new();
     private readonly ILoggerFactory         _loggerFactory;
     private readonly ILogger<PluginRuntime> _logger;
     private readonly SemaphoreSlim          _gate          = new(1, 1);
@@ -539,6 +540,8 @@ public sealed class PluginRuntime : IDisposable
             new PluginBrowser(id, _browser),
             _ffmpeg,
             _notices,
+            new PluginChatArchive(_infrastructure, _bot, _loggerFactory.CreateLogger<PluginChatArchive>()),
+            new PluginAgentTools(id, plugin.Manifest.Name, _agentTools, () => IsActive(plugin)),
             _settings.DataDirectory,
             _infrastructure.TimeZone);
     }
@@ -573,6 +576,7 @@ public sealed class PluginRuntime : IDisposable
                 context.ResetInitialization();
                 await plugin.Instance!.InitializeAsync(context, cancellationToken);
                 context.EventsHost.Seal();
+                context.AgentToolsHost.Seal();
                 context.PanelHost.Activate();
                 plugin.Initialized = true;
                 if (plugin.InitError is not null)

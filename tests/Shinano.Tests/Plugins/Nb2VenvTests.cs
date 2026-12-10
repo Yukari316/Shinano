@@ -362,6 +362,10 @@ public sealed class Nb2VenvTests
 
         public IPluginNotices Notices => throw new NotSupportedException();
 
+        public IPluginChatArchive ChatArchive => throw new NotSupportedException();
+
+        public IPluginAgentTools AgentTools => throw new NotSupportedException();
+
         public IPluginConfig<T> Config<T>() where T : class, new() => throw new NotSupportedException();
 
         public IPluginSecrets<T> Secrets<T>() where T : class, new() => throw new NotSupportedException();

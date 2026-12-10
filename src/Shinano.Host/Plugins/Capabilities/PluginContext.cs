@@ -34,29 +34,33 @@ internal sealed class PluginContext : IPluginInitializationContext
         IPluginFonts      fonts,
         IPluginImages     images,
         IPluginBrowser    browser,
-        IPluginTools      tools,
-        IPluginNotices    notices,
-        string            dataDirectory,
-        TimeZoneInfo      timeZone)
+        IPluginTools       tools,
+        IPluginNotices     notices,
+        IPluginChatArchive chatArchive,
+        PluginAgentTools   agentTools,
+        string             dataDirectory,
+        TimeZoneInfo       timeZone)
     {
-        TimeZone      = timeZone;
-        PluginId      = pluginId;
-        EventsHost    = events;
-        SchedulerHost = scheduler;
-        Database      = database;
-        Media         = media;
-        Buckets       = buckets;
-        Bot           = bot;
-        Assets        = assets;
-        _configStore  = configStore;
-        PanelHost     = panel;
-        Fonts         = fonts;
-        Images        = images;
-        Browser       = browser;
-        Tools         = tools;
-        DataDirectory = dataDirectory;
-        Notices       = notices;
-        _secretsPath  = Path.Combine(dataDirectory, SECRETS_DIRECTORY_NAME, pluginId + ".json");
+        TimeZone       = timeZone;
+        PluginId       = pluginId;
+        EventsHost     = events;
+        SchedulerHost  = scheduler;
+        Database       = database;
+        Media          = media;
+        Buckets        = buckets;
+        Bot            = bot;
+        Assets         = assets;
+        _configStore   = configStore;
+        PanelHost      = panel;
+        Fonts          = fonts;
+        Images         = images;
+        Browser        = browser;
+        Tools          = tools;
+        DataDirectory  = dataDirectory;
+        Notices        = notices;
+        ChatArchive    = chatArchive;
+        AgentToolsHost = agentTools;
+        _secretsPath   = Path.Combine(dataDirectory, SECRETS_DIRECTORY_NAME, pluginId + ".json");
     }
 
     /// <inheritdoc />
@@ -116,12 +120,13 @@ internal sealed class PluginContext : IPluginInitializationContext
     /// <inheritdoc />
     public void OnEnabledChanged(Action<bool> handler) => _enabledHandlers.Add(handler);
 
-    /// <summary>清空上次初始化失败时留下的事件订阅、后台任务、页面与 API、启停回调，重试初始化前调用。</summary>
+    /// <summary>清空上次初始化失败时留下的事件订阅、后台任务、页面与 API、工具登记与启停回调，重试初始化前调用。</summary>
     public void ResetInitialization()
     {
         EventsHost.Reset();
         SchedulerHost.Reset();
         PanelHost.Reset();
+        AgentToolsHost.Reset();
         _enabledHandlers.Clear();
     }
 
@@ -143,6 +148,15 @@ internal sealed class PluginContext : IPluginInitializationContext
 
     /// <inheritdoc />
     public IPluginNotices Notices { get; }
+
+    /// <inheritdoc />
+    public IPluginChatArchive ChatArchive { get; }
+
+    /// <summary>宿主侧的 Agent 工具能力。</summary>
+    public PluginAgentTools AgentToolsHost { get; }
+
+    /// <inheritdoc />
+    public IPluginAgentTools AgentTools => AgentToolsHost;
 
     /// <summary>插件在加载时声明的配置类型；未声明时为 null。</summary>
     public Type? ConfigType { get; set; }

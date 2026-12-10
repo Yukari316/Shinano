@@ -1,0 +1,134 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Sora.Core.Enums;
+
+namespace Shinano.Framework.Plugins;
+
+/// <summary>Agent 工具允许被调用的会话类型位标志。</summary>
+[Flags]
+public enum AgentSessionKind
+{
+    /// <summary>不适用于任何会话。</summary>
+    None = 0,
+
+    /// <summary>群聊共享上下文会话。</summary>
+    GroupShared = 1,
+
+    /// <summary>群聊内按发言者隔离的个人会话。</summary>
+    GroupPersonal = 2,
+
+    /// <summary>好友私聊会话。</summary>
+    Private = 4,
+
+    /// <summary>全部三类会话。</summary>
+    All = GroupShared | GroupPersonal | Private
+}
+
+/// <summary>一个由业务插件提供给 Agent 模型的工具定义。</summary>
+public sealed class AgentToolDefinition
+{
+    /// <summary>工具全局唯一名称（供模型 Function Calling 使用）。</summary>
+    public required string Name { get; init; }
+
+    /// <summary>面向管理面板展示的中文显示名。</summary>
+    public required string DisplayName { get; init; }
+
+    /// <summary>面向模型与管理面板的功能说明。</summary>
+    public required string Description { get; init; }
+
+    /// <summary>参数的 JSON Schema 定义对象（根类型应为 <c>object</c>）。</summary>
+    public required JsonObject ParametersSchema { get; init; }
+
+    /// <summary>
+    /// 是否为只读工具：true 表示只做查询/计算且无外部副作用（消费方首次发现时可自动启用）；
+    /// false 表示可能产生发消息或改数据等副作用（须管理员手动启用）。
+    /// </summary>
+    public bool IsReadOnly { get; init; } = true;
+
+    /// <summary>允许调用该工具的会话类型集合。</summary>
+    public AgentSessionKind AllowedSessions { get; init; } = AgentSessionKind.All;
+
+    /// <summary>工具执行处理器。</summary>
+    public required Func<AgentToolInvocationContext, JsonElement, CancellationToken, Task<AgentToolResult>> ExecuteAsync { get; init; }
+}
+
+/// <summary>调用 Agent 工具时传入的触发上下文，各工具据此完成权限、白名单与会话隔离校验。</summary>
+public sealed class AgentToolInvocationContext
+{
+    /// <summary>当前对话所属会话类型。</summary>
+    public required AgentSessionKind SessionKind { get; init; }
+
+    /// <summary>群号；私聊会话为 0。</summary>
+    public long GroupId { get; init; }
+
+    /// <summary>触发本次对话的发言者 QQ 号。</summary>
+    public required long SenderId { get; init; }
+
+    /// <summary>触发者是否为部署配置的 Bot Super User。</summary>
+    public bool IsSuperUser { get; init; }
+
+    /// <summary>群聊中触发者的 IM 群成员角色；私聊或未知时为 null。</summary>
+    public MemberRole? SenderRole { get; init; }
+
+    /// <summary>触发本次对话的协议消息 ID。</summary>
+    public long TriggerMessageId { get; init; }
+
+    /// <summary>单次用户提问周期内的唯一标识，供同轮多次工具调用追踪累计配额或去重状态。</summary>
+    public string TurnId { get; init; } = string.Empty;
+}
+
+/// <summary>工具返回给模型消费的一张多模态图片。</summary>
+public sealed class AgentToolImage
+{
+    /// <summary>图片 MIME 类型（如 <c>image/jpeg</c>、<c>image/png</c>、<c>image/webp</c>）。</summary>
+    public required string MediaType { get; init; }
+
+    /// <summary>原始图片字节。</summary>
+    public required byte[] Data { get; init; }
+}
+
+/// <summary>Agent 工具单次执行的返回结果。</summary>
+public sealed class AgentToolResult
+{
+    /// <summary>返回给模型的文本或 JSON 内容。</summary>
+    public string Text { get; init; } = string.Empty;
+
+    /// <summary>可选的附带图片列表（如历史聊天图片）。</summary>
+    public IReadOnlyList<AgentToolImage> Images { get; init; } = [];
+
+    /// <summary>是否代表工具执行失败或拒绝。</summary>
+    public bool IsError { get; init; }
+
+    /// <summary>构造成功结果。</summary>
+    public static AgentToolResult Success(string text, IReadOnlyList<AgentToolImage>? images = null) =>
+        new()
+        {
+            Text    = text,
+            Images  = images ?? [],
+            IsError = false
+        };
+
+    /// <summary>构造失败或拒绝结果（不中断整轮对话，交由模型自行降级）。</summary>
+    public static AgentToolResult Failure(string errorMessage) =>
+        new()
+        {
+            Text    = errorMessage,
+            IsError = true
+        };
+}
+
+/// <summary>宿主登记表中附带插件归属与启停状态的 Agent 工具描述。</summary>
+public sealed class RegisteredAgentTool
+{
+    /// <summary>提供该工具的插件 ID。</summary>
+    public required string PluginId { get; init; }
+
+    /// <summary>提供该工具的插件名称。</summary>
+    public required string PluginName { get; init; }
+
+    /// <summary>提供该工具的插件当前是否处于启用状态。</summary>
+    public required bool PluginEnabled { get; init; }
+
+    /// <summary>工具定义与执行处理器。</summary>
+    public required AgentToolDefinition Definition { get; init; }
+}

@@ -64,6 +64,12 @@ public interface IPluginInitializationContext
     /// <summary>经宿主通知全部 Super User。</summary>
     IPluginNotices Notices { get; }
 
+    /// <summary>当前机器人账号的只读聊天记录与聊天媒体查询能力。</summary>
+    IPluginChatArchive ChatArchive { get; }
+
+    /// <summary>宿主托管的跨插件 Agent 工具登记与发现能力。</summary>
+    IPluginAgentTools AgentTools { get; }
+
     /// <summary>
     /// 返回插件配置。<typeparamref name="T" /> 的无参构造结果即默认配置；配置存于数据库，切换账号保留。
     /// 同一插件只能使用一个配置类型，且须与 <see cref="IPanelRegistration.UseConfig{TConfig}" /> 声明的类型相同。
