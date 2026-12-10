@@ -17,6 +17,7 @@ const router = createRouter({
     { path: '/', name: 'overview', component: () => import('./views/OverviewView.vue'), meta: { title: '总览' } },
     { path: '/bot', name: 'bot', component: () => import('./views/BotView.vue'), meta: { title: 'Bot 状态' } },
     { path: '/plugins', name: 'plugins', component: () => import('./views/PluginsView.vue'), meta: { title: '插件管理' } },
+    { path: '/agent-tools', name: 'agent-tools', component: () => import('./views/AgentToolsView.vue'), meta: { title: 'Agent 工具' } },
     { path: '/plugins/:id', name: 'plugin', component: () => import('./views/PluginView.vue'), meta: { title: '插件' } },
     { path: '/stats', name: 'stats', component: () => import('./views/StatsView.vue'), meta: { title: '数据统计' } },
     { path: '/chats/group', name: 'chats-group', component: () => import('./views/ChatsView.vue'), meta: { title: '群聊', scope: 'Group' } },

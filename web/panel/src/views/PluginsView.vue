@@ -371,7 +371,7 @@ function dismissResult(): Promise<void> {
         </li>
         <li>bucket（清空后删除）：{{ preview.buckets.length > 0 ? preview.buckets.join('、') : '无' }}</li>
         <li>持久媒体引用（不再被引用的媒体经宽限期后回收）</li>
-        <li>配置、启用状态与顺序</li>
+        <li>配置、启用状态、顺序与 Agent 工具状态</li>
         <li>机密文件：{{ preview.secretsFile ? '有' : '无' }}</li>
         <li>浏览器用户目录：{{ preview.browserProfile ? '有' : '无' }}</li>
       </ul>

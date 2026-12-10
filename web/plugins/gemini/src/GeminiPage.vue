@@ -530,7 +530,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="text-sm opacity-70">
-        只读工具首次发现时自动启用，有副作用的工具须手动添加；手动移除后不会再次自动启用。保存立即生效。
+        此处管理 Gemini 自身选用的工具：只读工具首次发现时自动启用，有副作用的工具须手动添加；手动移除后不会再次自动启用。工具的全局启停与使用总览可在左侧「Agent 工具」页管理。
       </p>
       <p v-if="toolsState && !toolsState.toolCallEnabled" class="text-xs text-warning">
         Tool Call 总开关已关闭，当前不会向模型暴露下方工具。
@@ -541,12 +541,13 @@ onBeforeUnmount(() => {
           v-for="tool in toolsState.enabledTools"
           :key="tool.name"
           class="flex flex-wrap items-start gap-3 rounded-box bg-base-200 px-4 py-3 text-sm"
-          :class="{ 'opacity-65': !tool.pluginEnabled || !toolsState.toolCallEnabled }"
+          :class="{ 'opacity-65': !tool.pluginEnabled || !tool.hostEnabled || !toolsState.toolCallEnabled }"
         >
           <div class="flex min-w-0 flex-1 flex-col gap-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">{{ tool.displayName }}</span>
               <span class="font-mono text-xs opacity-60">{{ tool.name }}</span>
+              <span v-if="tool.version" class="text-xs opacity-60 tabular-nums">v{{ tool.version }}</span>
               <span class="badge badge-xs badge-ghost">{{ tool.pluginName }}</span>
               <span class="badge badge-xs" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
                 {{ tool.isReadOnly ? '只读' : '有副作用' }}
@@ -555,6 +556,7 @@ onBeforeUnmount(() => {
                 {{ formatSessionScope(scope) }}
               </span>
               <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline">所属插件已停用</span>
+              <span v-if="!tool.hostEnabled" class="badge badge-xs badge-error badge-outline">宿主已停用</span>
             </div>
             <p class="text-xs opacity-70 [overflow-wrap:anywhere]">{{ tool.description }}</p>
           </div>
@@ -754,12 +756,13 @@ onBeforeUnmount(() => {
                 v-for="tool in filteredAvailableTools"
                 :key="tool.name"
                 class="flex flex-wrap items-start gap-3 rounded-box bg-base-200 px-3 py-2.5 text-sm"
-                :class="{ 'opacity-65': !tool.pluginEnabled }"
+                :class="{ 'opacity-65': !tool.pluginEnabled || !tool.hostEnabled }"
               >
                 <div class="flex min-w-0 flex-1 flex-col gap-1">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="font-medium">{{ tool.displayName }}</span>
                     <span class="font-mono text-xs opacity-60">{{ tool.name }}</span>
+                    <span v-if="tool.version" class="text-xs opacity-60 tabular-nums">v{{ tool.version }}</span>
                     <span class="badge badge-xs badge-ghost">{{ tool.pluginName }}</span>
                     <span class="badge badge-xs" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
                       {{ tool.isReadOnly ? '只读' : '有副作用' }}
@@ -768,6 +771,7 @@ onBeforeUnmount(() => {
                       {{ formatSessionScope(scope) }}
                     </span>
                     <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline">所属插件已停用</span>
+                    <span v-if="!tool.hostEnabled" class="badge badge-xs badge-error badge-outline">宿主已停用</span>
                   </div>
                   <p class="text-xs opacity-70 [overflow-wrap:anywhere]">{{ tool.description }}</p>
                 </div>

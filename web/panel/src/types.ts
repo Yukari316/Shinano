@@ -63,6 +63,29 @@ export interface PluginSnapshot {
   commandTypes: PluginCommandType[]
 }
 
+export type AgentSessionScope = 'groupShared' | 'groupPersonal' | 'private'
+
+export interface AgentToolConsumerSnapshot {
+  pluginId: string
+  pluginName: string
+  pluginEnabled: boolean
+}
+
+export interface AgentToolSnapshot {
+  name: string
+  displayName: string
+  description: string
+  version: string
+  pluginId: string
+  pluginName: string
+  pluginEnabled: boolean
+  hostEnabled: boolean
+  effectiveEnabled: boolean
+  isReadOnly: boolean
+  allowedSessions: AgentSessionScope[]
+  consumers: AgentToolConsumerSnapshot[]
+}
+
 /** 宿主由配置类型导出的 JSON Schema 中面板用到的部分。 */
 export interface JsonSchema {
   type?: string | string[]

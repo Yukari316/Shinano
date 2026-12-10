@@ -66,9 +66,11 @@ export interface AgentToolItem {
   name: string
   displayName: string
   description: string
+  version: string
   pluginId: string
   pluginName: string
   pluginEnabled: boolean
+  hostEnabled: boolean
   isReadOnly: boolean
   allowedSessions: AgentSessionScope[]
 }

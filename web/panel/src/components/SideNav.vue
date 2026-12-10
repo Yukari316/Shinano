@@ -12,7 +12,8 @@ import {
   PhSlidersHorizontal,
   PhTerminalWindow,
   PhUser,
-  PhWarning
+  PhWarning,
+  PhWrench
 } from '@phosphor-icons/vue'
 import { computed, type Component } from 'vue'
 import { useRouter } from 'vue-router'
@@ -33,7 +34,8 @@ const router = useRouter()
 const main: NavItem[] = [
   { to: '/', label: '总览', icon: PhHouse, exact: true },
   { to: '/bot', label: 'Bot 状态', icon: PhRobot },
-  { to: '/plugins', label: '插件管理', icon: PhPuzzlePiece, exact: true }
+  { to: '/plugins', label: '插件管理', icon: PhPuzzlePiece, exact: true },
+  { to: '/agent-tools', label: 'Agent 工具', icon: PhWrench, exact: true }
 ]
 const data: NavItem[] = [
   { to: '/stats', label: '数据统计', icon: PhChartBar },
