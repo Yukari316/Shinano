@@ -54,6 +54,11 @@ public static class ApiRoutes
         plugins.MapPut("/{id}/secrets", PluginEndpoints.SaveSecretsAsync);
         app.MapGet($"{PLUGIN_WEB_PREFIX}/{{id}}/{{**path}}", PluginEndpoints.ServeWebFile).RequireAuthorization();
 
+        RouteGroupBuilder agentTools = api.MapGroup("/agent-tools");
+        agentTools.MapGet("/", AgentToolEndpoints.List);
+        agentTools.MapPost("/{name}/enable", AgentToolEndpoints.EnableAsync);
+        agentTools.MapPost("/{name}/disable", AgentToolEndpoints.DisableAsync);
+
         RouteGroupBuilder stats = api.MapGroup("/stats");
         stats.MapGet("/daily", StatsEndpoints.DailyAsync);
         stats.MapGet("/conversations", StatsEndpoints.ConversationsAsync);

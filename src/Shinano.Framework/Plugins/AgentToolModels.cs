@@ -30,6 +30,9 @@ public sealed class AgentToolDefinition
     /// <summary>工具全局唯一名称（供模型 Function Calling 使用）。</summary>
     public required string Name { get; init; }
 
+    /// <summary>可选：工具独立版本号；为空时默认继承提供方插件 <c>plugin.json</c> 的版本号。</summary>
+    public string? Version { get; init; }
+
     /// <summary>面向管理面板展示的中文显示名。</summary>
     public required string DisplayName { get; init; }
 
@@ -117,7 +120,7 @@ public sealed class AgentToolResult
         };
 }
 
-/// <summary>宿主登记表中附带插件归属与启停状态的 Agent 工具描述。</summary>
+/// <summary>宿主登记表中附带插件归属、版本与启停状态的 Agent 工具描述。</summary>
 public sealed class RegisteredAgentTool
 {
     /// <summary>提供该工具的插件 ID。</summary>
@@ -126,8 +129,14 @@ public sealed class RegisteredAgentTool
     /// <summary>提供该工具的插件名称。</summary>
     public required string PluginName { get; init; }
 
+    /// <summary>工具生效版本号（优先取工具独立声明，否则继承提供方插件版本）。</summary>
+    public string Version { get; init; } = string.Empty;
+
     /// <summary>提供该工具的插件当前是否处于启用状态。</summary>
     public required bool PluginEnabled { get; init; }
+
+    /// <summary>宿主层是否全局允许使用该工具。</summary>
+    public bool HostEnabled { get; init; } = true;
 
     /// <summary>工具定义与执行处理器。</summary>
     public required AgentToolDefinition Definition { get; init; }

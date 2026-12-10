@@ -95,10 +95,14 @@ public sealed class PluginRuntime : IDisposable
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            _infrastructure.Database.Global.CodeFirst.InitTables<PluginStateRecord, PluginConfigRecord>();
+            _infrastructure.Database.Global.CodeFirst.InitTables<PluginStateRecord, PluginConfigRecord, AgentToolStateRecord>();
             Dictionary<string, PluginStateRecord> states =
                 (await _infrastructure.Database.Global.Queryable<PluginStateRecord>().ToListAsync(cancellationToken))
                 .ToDictionary(state => state.PluginId);
+            Dictionary<string, bool> toolStates =
+                (await _infrastructure.Database.Global.Queryable<AgentToolStateRecord>().ToListAsync(cancellationToken))
+                .ToDictionary(record => record.ToolName, record => record.Enabled, StringComparer.Ordinal);
+            _agentTools.LoadPersistedStates(toolStates);
 
             foreach (LoadedPlugin plugin in Discover())
             {
@@ -413,6 +417,47 @@ public sealed class PluginRuntime : IDisposable
         }
     }
 
+    /// <summary>返回宿主内全部已登记的 Agent 工具快照（含版本、提供插件、消费插件与全局启停状态）。</summary>
+    public IReadOnlyList<AgentToolSnapshot> GetAgentTools() => _agentTools.GetSnapshots();
+
+    /// <summary>在宿主层全局启用或停用指定 Agent 工具并持久化，立即对全部消费插件生效。</summary>
+    public async Task<AgentToolUpdateResult> SetAgentToolEnabledAsync(string toolName, bool enabled, CancellationToken cancellationToken)
+    {
+        string normalized = toolName.Trim();
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_suspended)
+                return new AgentToolUpdateResult
+                {
+                    Status = AgentToolUpdateStatus.Suspended,
+                    Error  = SUSPENDED_ERROR
+                };
+            if (!_agentTools.TryFindOwnerPluginId(normalized, out string pluginId))
+                return new AgentToolUpdateResult
+                {
+                    Status = AgentToolUpdateStatus.NotFound,
+                    Error  = $"Agent 工具 {normalized} 不存在"
+                };
+
+            AgentToolStateRecord record = new()
+            {
+                ToolName  = normalized,
+                PluginId  = pluginId,
+                Enabled   = enabled,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            await _infrastructure.Database.Global.Storageable(record).ExecuteCommandAsync(cancellationToken);
+            _agentTools.SetHostEnabled(normalized, enabled);
+            _logger.LogInformation("宿主 Agent 工具 {ToolName}（插件 {PluginId}）已{State}", normalized, pluginId, enabled ? "启用" : "停用");
+            return new AgentToolUpdateResult { Status = AgentToolUpdateStatus.Updated };
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>返回启用中插件的专有面板；插件未启用或没有登记页面时返回 null。</summary>
     internal PluginPanel? FindActivePage(string pluginId) =>
         Find(pluginId) is { Context.PanelHost: { Title: not null } panel } plugin && IsActive(plugin) ? panel : null;
@@ -541,7 +586,7 @@ public sealed class PluginRuntime : IDisposable
             _ffmpeg,
             _notices,
             new PluginChatArchive(_infrastructure, _bot, _loggerFactory.CreateLogger<PluginChatArchive>()),
-            new PluginAgentTools(id, plugin.Manifest.Name, _agentTools, () => IsActive(plugin)),
+            new PluginAgentTools(id, plugin.Manifest.Name, plugin.Manifest.Version, _agentTools, () => IsActive(plugin)),
             _settings.DataDirectory,
             _infrastructure.TimeZone);
     }

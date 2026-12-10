@@ -55,10 +55,12 @@ public sealed class PluginDataPurgerIntegrationTests : IDisposable
                 $"create table {global}.purge_test_extra (id int)",
                 $"create table {account}.purge_test_entry (id int)",
                 $"create table {other}.purge_test_entry (id int)");
-            database.Global.CodeFirst.InitTables<SchemaVersionRecord, PluginConfigRecord, PluginStateRecord>();
+            database.Global.CodeFirst.InitTables<SchemaVersionRecord, PluginConfigRecord, PluginStateRecord, AgentToolStateRecord>();
             await database.Global.Insertable(new[] { Version(PLUGIN_ID), Version(OTHER_PLUGIN) }).ExecuteCommandAsync(Token);
             await database.Global.Insertable(new[] { Config(PLUGIN_ID), Config(OTHER_PLUGIN) }).ExecuteCommandAsync(Token);
             await database.Global.Insertable(new[] { State(PLUGIN_ID), State(OTHER_PLUGIN) }).ExecuteCommandAsync(Token);
+            await database.Global.Insertable(new[] { ToolState("purge_test_tool", PLUGIN_ID), ToolState("purge_other_tool", OTHER_PLUGIN) })
+                                 .ExecuteCommandAsync(Token);
             await using (BufferedMedia media = await BufferedMedia.CreateAsync(new MemoryStream("purge"u8.ToArray()), 1024, Token))
                 await infrastructure.PersistentMedia.StoreAsync(
                     media,
@@ -101,6 +103,9 @@ public sealed class PluginDataPurgerIntegrationTests : IDisposable
             Assert.Equal(
                 [OTHER_PLUGIN],
                 await database.Global.Queryable<PluginStateRecord>().Where(record => ids.Contains(record.PluginId)).Select(record => record.PluginId).ToListAsync(Token));
+            Assert.Equal(
+                [OTHER_PLUGIN],
+                await database.Global.Queryable<AgentToolStateRecord>().Where(record => ids.Contains(record.PluginId)).Select(record => record.PluginId).ToListAsync(Token));
             Assert.False(await database.Global.Queryable<MediaReferenceRecord>().AnyAsync(reference => reference.PluginId == PLUGIN_ID, Token));
             Assert.Null(await infrastructure.Storage.DeleteBucketAsync(bucket, Token));
             Assert.False(File.Exists(secrets));
@@ -180,6 +185,15 @@ public sealed class PluginDataPurgerIntegrationTests : IDisposable
         new()
         {
             PluginId  = pluginId,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+
+    private static AgentToolStateRecord ToolState(string toolName, string pluginId) =>
+        new()
+        {
+            ToolName  = toolName,
+            PluginId  = pluginId,
+            Enabled   = true,
             UpdatedAt = DateTimeOffset.UtcNow
         };
 

@@ -362,7 +362,12 @@ public sealed class PluginDataPurger : BackgroundService
         ISqlSugarClient global = _infrastructure.Database.Global;
         int config = await global.Deleteable<PluginConfigRecord>().In(pluginId).ExecuteCommandAsync();
         int state = await global.Deleteable<PluginStateRecord>().In(pluginId).ExecuteCommandAsync();
-        return $"删除配置 {config} 条，启用状态与顺序 {state} 条";
+        int tools = global.DbMaintenance.IsAnyTable(AgentToolStateRecord.TABLE_NAME, false)
+            ? await global.Deleteable<AgentToolStateRecord>().Where(record => record.PluginId == pluginId).ExecuteCommandAsync()
+            : 0;
+        return tools > 0
+            ? $"删除配置 {config} 条，启用状态与顺序 {state} 条，Agent 工具状态 {tools} 条"
+            : $"删除配置 {config} 条，启用状态与顺序 {state} 条";
     }
 
     private string DeleteSecrets(string pluginId)
