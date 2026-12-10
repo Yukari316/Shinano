@@ -277,9 +277,11 @@ internal static class GeminiPanelEndpoints
                 Name            = item.Definition.Name,
                 DisplayName     = item.Definition.DisplayName,
                 Description     = item.Definition.Description,
+                Version         = item.Version,
                 PluginId        = item.PluginId,
                 PluginName      = item.PluginName,
                 PluginEnabled   = item.PluginEnabled,
+                HostEnabled     = item.HostEnabled,
                 IsReadOnly      = item.Definition.IsReadOnly,
                 AllowedSessions = FormatAllowedSessions(item.Definition.AllowedSessions)
             };

@@ -93,6 +93,9 @@ public sealed class GeminiPlugin : IShinanoPlugin
         await _toolSettings!.LoadAsync();
         await _usage!.LoadAsync();
         context.AgentTools.Register(_historyTool!.CreateDefinition());
+        context.AgentTools.RegisterConsumer(
+            () => _toolSettings!.ToolCallEnabled,
+            tool => _toolSettings!.IsToolEnabled(tool.Definition.Name, tool.Definition.IsReadOnly));
         context.Events.Subscribe<MessageReceivedEvent>(_handler!.HandleAsync);
         context.Scheduler.Register(SESSION_PURGE_JOB, SessionPurgeInterval, PurgeSessionsAsync, runImmediately: false);
         context.Panel.UsePage(PAGE_TITLE, PAGE_ENTRY);

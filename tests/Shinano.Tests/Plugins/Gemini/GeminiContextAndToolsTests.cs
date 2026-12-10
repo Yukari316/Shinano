@@ -206,6 +206,7 @@ public sealed class GeminiContextAndToolsTests
         registry.Register(
             "gemini",
             "Gemini",
+            "1.3.0",
             () => true,
             new AgentToolDefinition
             {
@@ -220,10 +221,12 @@ public sealed class GeminiContextAndToolsTests
         registry.Register(
             "demo",
             "演示插件",
+            "2.0.0",
             () => readOnlyPluginEnabled,
             new AgentToolDefinition
             {
                 Name             = "ro_disabled_plugin",
+                Version          = "2.1.0-beta",
                 DisplayName      = "停用插件的只读工具",
                 Description      = "所属插件停用后保留显示",
                 ParametersSchema = new JsonObject { ["type"] = "object" },
@@ -234,6 +237,7 @@ public sealed class GeminiContextAndToolsTests
         registry.Register(
             "demo",
             "演示插件",
+            "2.0.0",
             () => true,
             new AgentToolDefinition
             {
@@ -254,11 +258,24 @@ public sealed class GeminiContextAndToolsTests
         GeminiToolsView view = GeminiPanelEndpoints.BuildToolsView(settings, new RegistryAgentToolsAdapter(registry));
         Assert.True(view.ToolCallEnabled);
         Assert.Equal(2, view.EnabledTools.Count);
-        Assert.Contains(view.EnabledTools, item => item.Name == "ro_active" && item.PluginEnabled && item.AllowedSessions.SequenceEqual(["groupShared"]));
-        Assert.Contains(view.EnabledTools, item => item.Name == "ro_disabled_plugin" && !item.PluginEnabled);
+        Assert.Contains(
+            view.EnabledTools,
+            item => item.Name == "ro_active"
+                    && item.Version == "1.3.0"
+                    && item.PluginEnabled
+                    && item.HostEnabled
+                    && item.AllowedSessions.SequenceEqual(["groupShared"]));
+        Assert.Contains(
+            view.EnabledTools,
+            item => item.Name == "ro_disabled_plugin"
+                    && item.Version == "2.1.0-beta"
+                    && !item.PluginEnabled
+                    && item.HostEnabled);
         GeminiAgentToolView sideEffect = Assert.Single(view.AvailableToAdd);
         Assert.Equal("side_effect_tool", sideEffect.Name);
+        Assert.Equal("2.0.0", sideEffect.Version);
         Assert.False(sideEffect.IsReadOnly);
+        Assert.False(sideEffect.HostEnabled);
     }
 
     [Fact]
@@ -561,41 +578,85 @@ public sealed class GeminiContextAndToolsTests
     }
 
     [Fact]
-    public void HostAgentToolRegistry_TracksPluginEnableStateAndValidatesUniqueness()
+    public void HostAgentToolRegistry_TracksHostStateVersionsConsumersAndValidatesUniqueness()
     {
         HostAgentToolRegistry registry = new();
         bool pluginEnabled = true;
+        bool consumerPluginEnabled = true;
+        bool consumerSwitch = true;
 
-        AgentToolDefinition tool = new()
+        AgentToolDefinition readonlyTool = new()
         {
             Name             = "sample_readonly_tool",
-            DisplayName      = "示例工具",
-            Description      = "测试登记",
+            DisplayName      = "示例只读工具",
+            Description      = "测试登记与版本继承",
             ParametersSchema = new JsonObject { ["type"] = "object" },
             IsReadOnly       = true,
             ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
         };
+        AgentToolDefinition sideEffectTool = new()
+        {
+            Name             = "sample_write_tool",
+            Version          = "0.9.0",
+            DisplayName      = "示例副作用工具",
+            Description      = "测试独立版本与默认停用",
+            ParametersSchema = new JsonObject { ["type"] = "object" },
+            IsReadOnly       = false,
+            ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
+        };
 
-        registry.Register("sample", "示例插件", () => pluginEnabled, tool);
-        Assert.Single(registry.GetAvailableTools());
-        Assert.Single(registry.GetRegisteredTools());
+        registry.Register("sample", "示例插件", "1.4.2", () => pluginEnabled, readonlyTool);
+        registry.Register("sample", "示例插件", "1.4.2", () => pluginEnabled, sideEffectTool);
+        registry.RegisterConsumer("gemini", "Gemini", () => consumerPluginEnabled, () => consumerSwitch, t => t.Definition.IsReadOnly);
 
         // 同名工具禁止跨插件重复登记。
-        Assert.Throws<InvalidOperationException>(() => registry.Register("other", "其他插件", () => true, tool));
+        Assert.Throws<InvalidOperationException>(() => registry.Register("other", "其他插件", "1.0.0", () => true, readonlyTool));
 
-        // 停用所属插件：从可用列表消失，但保留在已登记列表中并标记 PluginEnabled = false。
+        // 默认分级：只读默认宿主启用且继承插件版本，副作用默认宿主停用且使用工具独立版本。
+        IReadOnlyList<RegisteredAgentTool> available = registry.GetAvailableTools();
+        RegisteredAgentTool onlyAvailable = Assert.Single(available);
+        Assert.Equal("sample_readonly_tool", onlyAvailable.Definition.Name);
+        Assert.Equal("1.4.2", onlyAvailable.Version);
+        Assert.True(onlyAvailable.HostEnabled);
+
+        IReadOnlyList<AgentToolSnapshot> snapshots = registry.GetSnapshots();
+        Assert.Equal(2, snapshots.Count);
+        AgentToolSnapshot roSnap = Assert.Single(snapshots, s => s.Name == "sample_readonly_tool");
+        AgentToolSnapshot rwSnap = Assert.Single(snapshots, s => s.Name == "sample_write_tool");
+        Assert.Equal("1.4.2", roSnap.Version);
+        Assert.True(roSnap.EffectiveEnabled);
+        Assert.Equal("gemini", Assert.Single(roSnap.Consumers).PluginId);
+        Assert.True(roSnap.Consumers[0].PluginEnabled);
+        Assert.Equal("0.9.0", rwSnap.Version);
+        Assert.False(rwSnap.HostEnabled);
+        Assert.False(rwSnap.EffectiveEnabled);
+        Assert.Empty(rwSnap.Consumers);
+
+        // 宿主层停用只读工具、启用副作用工具：立即影响 GetAvailableTools 与快照。
+        Assert.True(registry.SetHostEnabled("sample_readonly_tool", false));
+        Assert.True(registry.SetHostEnabled("sample_write_tool", true));
+        Assert.Equal("sample_write_tool", Assert.Single(registry.GetAvailableTools()).Definition.Name);
+
+        // 消费插件停用时保留使用条目并标 PluginEnabled = false；关闭消费方总开关则不再列为使用者。
+        consumerPluginEnabled = false;
+        AgentToolConsumerSnapshot pausedConsumer = Assert.Single(registry.GetSnapshots().Single(s => s.Name == "sample_readonly_tool").Consumers);
+        Assert.False(pausedConsumer.PluginEnabled);
+        consumerSwitch = false;
+        Assert.Empty(registry.GetSnapshots().Single(s => s.Name == "sample_readonly_tool").Consumers);
+
+        // 停用提供插件：从可用列表消失，但保留在已登记列表中并标记 PluginEnabled = false。
         pluginEnabled = false;
         Assert.Empty(registry.GetAvailableTools());
-        IReadOnlyList<RegisteredAgentTool> registered = registry.GetRegisteredTools();
-        Assert.Single(registered);
-        Assert.False(registered[0].PluginEnabled);
+        Assert.All(registry.GetRegisteredTools(), item => Assert.False(item.PluginEnabled));
 
-        // 重新启用自动恢复。
+        // 持久化加载恢复只读启用，重新启用插件后恢复可用。
         pluginEnabled = true;
-        Assert.Single(registry.GetAvailableTools());
+        registry.LoadPersistedStates(new Dictionary<string, bool> { ["sample_readonly_tool"] = true, ["sample_write_tool"] = false });
+        Assert.Equal("sample_readonly_tool", Assert.Single(registry.GetAvailableTools()).Definition.Name);
 
-        // 重置清理。
+        // 重置清理同时清空工具与消费方登记。
         registry.ResetPlugin("sample");
+        registry.ResetPlugin("gemini");
         Assert.Empty(registry.GetRegisteredTools());
     }
 
@@ -744,6 +805,9 @@ public sealed class GeminiContextAndToolsTests
         public RegistryAgentToolsAdapter(HostAgentToolRegistry registry) => _registry = registry;
 
         public void Register(AgentToolDefinition tool) => throw new NotSupportedException();
+
+        public void RegisterConsumer(Func<bool> isConsumerEnabled, Func<RegisteredAgentTool, bool> usesTool) =>
+            throw new NotSupportedException();
 
         public IReadOnlyList<RegisteredAgentTool> GetAvailableTools() => _registry.GetAvailableTools();
 

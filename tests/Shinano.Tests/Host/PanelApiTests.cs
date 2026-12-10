@@ -383,6 +383,46 @@ public sealed class PanelApiTests
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/packages/missing/data", Token)).StatusCode);
     }
 
+    [Fact]
+    public async Task AgentToolsApi_ListsRegisteredToolsWithVersionAndConsumers_AndPersistsToggle()
+    {
+        await using PanelHarness panel = await PanelHarness.StartAsync(_fixture.Ready, _fixture.BucketPrefix, "artifacts/plugins", "gemini");
+        using HttpClient client = await LoggedInClientAsync(panel);
+
+        // 启用前未初始化，工具列表为空。
+        JsonArray? initial = await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token);
+        Assert.NotNull(initial);
+        Assert.Empty(initial);
+
+        Assert.Null(await panel.Plugins.Runtime.EnableAsync("gemini", Token));
+
+        JsonArray? tools = await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token);
+        JsonObject? historyTool = Assert.Single(tools ?? [])?.AsObject();
+        Assert.NotNull(historyTool);
+        Assert.Equal("gemini_fetch_group_history", historyTool["name"]?.GetValue<string>());
+        Assert.Equal("gemini", historyTool["pluginId"]?.GetValue<string>());
+        Assert.False(string.IsNullOrWhiteSpace(historyTool["version"]?.GetValue<string>()));
+        Assert.True(historyTool["pluginEnabled"]?.GetValue<bool>());
+        Assert.True(historyTool["hostEnabled"]?.GetValue<bool>());
+        Assert.True(historyTool["effectiveEnabled"]?.GetValue<bool>());
+        JsonNode? consumer = Assert.Single(historyTool["consumers"]?.AsArray() ?? []);
+        Assert.Equal("gemini", consumer?["pluginId"]?.GetValue<string>());
+        Assert.True(consumer?["pluginEnabled"]?.GetValue<bool>());
+
+        // 宿主层停用后立即生效，并在再次启用后恢复；不存在的工具返回 404。
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync("/api/agent-tools/gemini_fetch_group_history/disable", null, Token)).StatusCode);
+        JsonObject? disabled = Assert.Single(await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token) ?? [])?.AsObject();
+        Assert.False(disabled?["hostEnabled"]?.GetValue<bool>());
+        Assert.False(disabled?["effectiveEnabled"]?.GetValue<bool>());
+
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync("/api/agent-tools/gemini_fetch_group_history/enable", null, Token)).StatusCode);
+        JsonObject? enabled = Assert.Single(await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token) ?? [])?.AsObject();
+        Assert.True(enabled?["hostEnabled"]?.GetValue<bool>());
+        Assert.True(enabled?["effectiveEnabled"]?.GetValue<bool>());
+
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsync("/api/agent-tools/missing_tool/disable", null, Token)).StatusCode);
+    }
+
     private Task<PanelHarness> StartAsync() =>
         PanelHarness.StartAsync(_fixture.Ready, _fixture.BucketPrefix, TEST_PLUGINS, PLUGIN_A, PLUGIN_B);
 

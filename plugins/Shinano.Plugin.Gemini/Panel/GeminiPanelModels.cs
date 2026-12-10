@@ -187,6 +187,9 @@ public sealed class GeminiAgentToolView
     /// <summary>功能说明。</summary>
     public required string Description { get; init; }
 
+    /// <summary>工具生效版本号。</summary>
+    public string Version { get; init; } = string.Empty;
+
     /// <summary>所属插件 ID。</summary>
     public required string PluginId { get; init; }
 
@@ -195,6 +198,9 @@ public sealed class GeminiAgentToolView
 
     /// <summary>所属插件当前是否处于启用状态。</summary>
     public required bool PluginEnabled { get; init; }
+
+    /// <summary>宿主层是否全局允许使用该工具。</summary>
+    public bool HostEnabled { get; init; } = true;
 
     /// <summary>是否为只读工具；false 表示可能产生外部副作用。</summary>
     public required bool IsReadOnly { get; init; }
