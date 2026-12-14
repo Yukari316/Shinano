@@ -4,24 +4,21 @@ using Sora.Core.Enums;
 
 namespace Shinano.Framework.Plugins;
 
-/// <summary>Agent 工具允许被调用的会话类型位标志。</summary>
+/// <summary>Agent 工具允许被调用的会话类型位标志（群聊同时覆盖群共享与群内个人上下文）。</summary>
 [Flags]
 public enum AgentSessionKind
 {
     /// <summary>不适用于任何会话。</summary>
     None = 0,
 
-    /// <summary>群聊共享上下文会话。</summary>
-    GroupShared = 1,
-
-    /// <summary>群聊内按发言者隔离的个人会话。</summary>
-    GroupPersonal = 2,
+    /// <summary>群聊会话（同时覆盖群共享上下文与群内个人隔离上下文）。</summary>
+    Group = 1,
 
     /// <summary>好友私聊会话。</summary>
-    Private = 4,
+    Private = 2,
 
-    /// <summary>全部三类会话。</summary>
-    All = GroupShared | GroupPersonal | Private
+    /// <summary>全部会话类型（群聊与好友私聊）。</summary>
+    All = Group | Private
 }
 
 /// <summary>一个由业务插件提供给 Agent 模型的工具定义。</summary>
@@ -48,7 +45,7 @@ public sealed class AgentToolDefinition
     /// </summary>
     public bool IsReadOnly { get; init; } = true;
 
-    /// <summary>允许调用该工具的会话类型集合。</summary>
+    /// <summary>允许调用该工具的会话类型集合（群聊同时涵盖群共享与群内个人上下文，默认群聊与私聊全部启用）。</summary>
     public AgentSessionKind AllowedSessions { get; init; } = AgentSessionKind.All;
 
     /// <summary>工具执行处理器。</summary>
@@ -58,7 +55,7 @@ public sealed class AgentToolDefinition
 /// <summary>调用 Agent 工具时传入的触发上下文，各工具据此完成权限、白名单与会话隔离校验。</summary>
 public sealed class AgentToolInvocationContext
 {
-    /// <summary>当前对话所属会话类型。</summary>
+    /// <summary>当前对话所属会话类型（群聊或好友私聊）。</summary>
     public required AgentSessionKind SessionKind { get; init; }
 
     /// <summary>群号；私聊会话为 0。</summary>

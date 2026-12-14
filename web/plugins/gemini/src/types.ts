@@ -60,7 +60,7 @@ export interface UsageSummary {
   daily: DailyUsageRow[]
 }
 
-export type AgentSessionScope = 'groupShared' | 'groupPersonal' | 'private'
+export type AgentSessionScope = 'group' | 'private'
 
 export interface AgentToolItem {
   name: string

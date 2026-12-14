@@ -29,8 +29,7 @@ const EFFORT_LABELS: Record<string, string> = {
 
 const ALL_EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh']
 const SESSION_SCOPE_LABELS: Record<AgentSessionScope, string> = {
-  groupShared: '群共享',
-  groupPersonal: '群个人',
+  group: '群聊',
   private: '私聊'
 }
 

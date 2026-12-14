@@ -260,8 +260,7 @@ public sealed partial class HostAgentToolRegistry
     private static string[] FormatAllowedSessions(AgentSessionKind sessions)
     {
         List<string> labels = [];
-        if (sessions.HasFlag(AgentSessionKind.GroupShared)) labels.Add("groupShared");
-        if (sessions.HasFlag(AgentSessionKind.GroupPersonal)) labels.Add("groupPersonal");
+        if (sessions.HasFlag(AgentSessionKind.Group)) labels.Add("group");
         if (sessions.HasFlag(AgentSessionKind.Private)) labels.Add("private");
         return [.. labels];
     }

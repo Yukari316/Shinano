@@ -63,7 +63,7 @@ export interface PluginSnapshot {
   commandTypes: PluginCommandType[]
 }
 
-export type AgentSessionScope = 'groupShared' | 'groupPersonal' | 'private'
+export type AgentSessionScope = 'group' | 'private'
 
 export interface AgentToolConsumerSnapshot {
   pluginId: string

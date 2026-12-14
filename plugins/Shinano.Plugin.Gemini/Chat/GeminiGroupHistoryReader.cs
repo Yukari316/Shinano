@@ -842,7 +842,7 @@ public sealed class GeminiTurnHistoryTracker
         return new Scope(this, turnId);
     }
 
-    /// <summary>读取指定轮次的追踪状态；非共享会话或已结束时返回 null。</summary>
+    /// <summary>读取指定轮次的追踪状态；非群聊会话或已结束时返回 null。</summary>
     internal TurnHistoryState? TryGet(string turnId) =>
         turnId.Length > 0 && _turns.TryGetValue(turnId, out TurnHistoryState? state) ? state : null;
 

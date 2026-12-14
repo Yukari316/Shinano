@@ -33,7 +33,7 @@ public sealed class AgentToolSnapshot
     /// <summary>是否为只读工具；false 表示可能产生外部副作用。</summary>
     public required bool IsReadOnly { get; init; }
 
-    /// <summary>允许调用该工具的会话范围标识（<c>groupShared</c>、<c>groupPersonal</c>、<c>private</c>）。</summary>
+    /// <summary>允许调用该工具的会话范围标识（<c>group</c>、<c>private</c>）。</summary>
     public required string[] AllowedSessions { get; init; }
 
     /// <summary>当前选用该工具的消费方插件列表。</summary>

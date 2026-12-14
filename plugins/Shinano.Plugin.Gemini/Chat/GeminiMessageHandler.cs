@@ -104,7 +104,7 @@ public sealed class GeminiMessageHandler
 
         GroupId groupId = isGroup ? e.Message.GroupId : default;
         UserId userId = e.Message.SenderId;
-        AgentSessionKind sessionKind = trigger.SessionKind;
+        GeminiSessionKind sessionKind = trigger.SessionKind;
         string session = FormatSession(sessionKind, groupId, userId);
 
         // 新对话清空命令：受白名单约束、不消耗冷却、终止事件链。
@@ -133,9 +133,9 @@ public sealed class GeminiMessageHandler
         // 先占用会话与冷却再读取输入，生成中或冷却中的触发不必下载图片。
         int maxTurns = sessionKind switch
         {
-            AgentSessionKind.GroupShared   => config.GroupSharedMaxTurns,
-            AgentSessionKind.GroupPersonal => config.GroupPersonalMaxTurns,
-            _                              => config.PrivateMaxTurns
+            GeminiSessionKind.GroupShared   => config.GroupSharedMaxTurns,
+            GeminiSessionKind.GroupPersonal => config.GroupPersonalMaxTurns,
+            _                               => config.PrivateMaxTurns
         };
         TimeSpan idleTimeout = TimeSpan.FromMinutes(config.ConversationTimeoutMinutes);
         if (!_conversations.TryBeginTurn(sessionKind, groupId, userId, maxTurns, idleTimeout, out GeminiTurnLease lease))
@@ -208,7 +208,7 @@ public sealed class GeminiMessageHandler
 
         long triggerMessageId = (long)e.Message.MessageId;
         GroupHistoryDraft autoHistory = GroupHistoryDraft.Empty;
-        if (sessionKind == AgentSessionKind.GroupShared && config.AutoHistoryCount > 0)
+        if (sessionKind == GeminiSessionKind.GroupShared && config.AutoHistoryCount > 0)
         {
             try
             {
@@ -261,6 +261,7 @@ public sealed class GeminiMessageHandler
         // 空 effort 表示保存模型时已确认它不支持思考，不能再按模型名推断出档位。
         string effort = settings.Effort.Length == 0 ? string.Empty : GeminiModelCapabilities.NormalizeEffort(model, settings.Effort);
 
+        AgentSessionKind toolSessionKind = ToAgentSessionKind(sessionKind);
         IReadOnlyList<RegisteredAgentTool> activeTools = ResolveActiveTools(sessionKind);
         string turnId = Guid.NewGuid().ToString("N");
         List<long> turnConsumedIds = [.. lease.ConsumedMessageIds];
@@ -301,7 +302,7 @@ public sealed class GeminiMessageHandler
 
         AgentToolInvocationContext invocationContext = new()
         {
-            SessionKind      = sessionKind,
+            SessionKind      = toolSessionKind,
             GroupId          = isGroup ? (long)groupId : 0,
             SenderId         = (long)userId,
             IsSuperUser      = _bot.SuperUsers.Contains((long)userId),
@@ -310,7 +311,7 @@ public sealed class GeminiMessageHandler
             TurnId           = turnId
         };
 
-        using IDisposable? turnScope = sessionKind == AgentSessionKind.GroupShared
+        using IDisposable? turnScope = isGroup
             ? _turnTracker.BeginTurn(turnId, autoHistory.OldestCursor, turnConsumedIds, memberNames)
             : null;
         using SlowReplyNoticeGuard slowNotice = StartSlowReplyNotice(e, config.SlowReplyNoticeSeconds);
@@ -419,7 +420,7 @@ public sealed class GeminiMessageHandler
 
         ChatArchiveCursor? nextWatermark = ResolveNextWatermark(sessionKind, lease.PreviousHistoryWatermark, autoHistory.LatestCursor, e.Message.Time);
         List<long> newlyConsumed = [];
-        if (sessionKind == AgentSessionKind.GroupShared)
+        if (sessionKind == GeminiSessionKind.GroupShared)
         {
             if (triggerMessageId > 0) newlyConsumed.Add(triggerMessageId);
             foreach (PluginChatMessage historyMsg in autoHistory.Messages)
@@ -455,17 +456,33 @@ public sealed class GeminiMessageHandler
             response.Usage?.FormatSummary(response.Elapsed, costUsd) ?? "未返回 token 用量");
     }
 
-    private IReadOnlyList<RegisteredAgentTool> ResolveActiveTools(AgentSessionKind sessionKind)
+    private IReadOnlyList<RegisteredAgentTool> ResolveActiveTools(GeminiSessionKind sessionKind) =>
+        SelectActiveTools(
+            sessionKind,
+            _toolSettings.ToolCallEnabled,
+            _agentTools.GetAvailableTools(),
+            _toolSettings.IsToolEnabled);
+
+    /// <summary>将 Gemini 对话上下文类型映射为跨插件 Agent 工具的会话范围（群聊不区分群共享与群内个人）。</summary>
+    internal static AgentSessionKind ToAgentSessionKind(GeminiSessionKind sessionKind) =>
+        sessionKind == GeminiSessionKind.Private ? AgentSessionKind.Private : AgentSessionKind.Group;
+
+    /// <summary>按总开关、会话适用范围与单工具启用状态筛选本次提问暴露给模型的工具列表。</summary>
+    internal static IReadOnlyList<RegisteredAgentTool> SelectActiveTools(
+        GeminiSessionKind                  sessionKind,
+        bool                               toolCallEnabled,
+        IReadOnlyList<RegisteredAgentTool> availableTools,
+        Func<string, bool, bool>           isToolEnabled)
     {
-        if (!_toolSettings.ToolCallEnabled)
+        if (!toolCallEnabled)
             return [];
 
-        IReadOnlyList<RegisteredAgentTool> available = _agentTools.GetAvailableTools();
+        AgentSessionKind toolSessionKind = ToAgentSessionKind(sessionKind);
         List<RegisteredAgentTool> active = [];
-        foreach (RegisteredAgentTool tool in available)
+        foreach (RegisteredAgentTool tool in availableTools)
         {
-            if ((tool.Definition.AllowedSessions & sessionKind) == 0) continue;
-            if (!_toolSettings.IsToolEnabled(tool.Definition.Name, tool.Definition.IsReadOnly)) continue;
+            if ((tool.Definition.AllowedSessions & toolSessionKind) == 0) continue;
+            if (!isToolEnabled(tool.Definition.Name, tool.Definition.IsReadOnly)) continue;
             active.Add(tool);
         }
 
@@ -473,7 +490,7 @@ public sealed class GeminiMessageHandler
     }
 
     private string BuildFinalPrompt(
-        AgentSessionKind                  sessionKind,
+        GeminiSessionKind                 sessionKind,
         MessageReceivedEvent              e,
         IReadOnlyDictionary<long, string> memberNames,
         string                            prompt,
@@ -481,7 +498,7 @@ public sealed class GeminiMessageHandler
         IReadOnlyList<IndexedMedia>       keptHistoryImages,
         int                               promptImageCount)
     {
-        if (sessionKind != AgentSessionKind.GroupShared)
+        if (sessionKind != GeminiSessionKind.GroupShared)
             return prompt;
 
         long senderId = (long)e.Message.SenderId;
@@ -515,12 +532,12 @@ public sealed class GeminiMessageHandler
     }
 
     private ChatArchiveCursor? ResolveNextWatermark(
-        AgentSessionKind   sessionKind,
+        GeminiSessionKind  sessionKind,
         ChatArchiveCursor? previousWatermark,
         ChatArchiveCursor? fetchedLatestCursor,
         DateTime           triggerMessageTime)
     {
-        if (sessionKind != AgentSessionKind.GroupShared) return null;
+        if (sessionKind != GeminiSessionKind.GroupShared) return null;
         if (fetchedLatestCursor is not null) return fetchedLatestCursor;
         if (previousWatermark is not null) return previousWatermark;
 
@@ -541,12 +558,12 @@ public sealed class GeminiMessageHandler
         return SlowReplyNoticeGuard.Start(e, TimeSpan.FromSeconds(delaySeconds), _time, _logger);
     }
 
-    private static string FormatSession(AgentSessionKind sessionKind, GroupId groupId, UserId userId) =>
+    private static string FormatSession(GeminiSessionKind sessionKind, GroupId groupId, UserId userId) =>
         sessionKind switch
         {
-            AgentSessionKind.GroupShared   => $"群共享 {(long)groupId}",
-            AgentSessionKind.GroupPersonal => $"群个人 {(long)groupId}/{(long)userId}",
-            _                              => $"好友私聊 {(long)userId}"
+            GeminiSessionKind.GroupShared   => $"群共享 {(long)groupId}",
+            GeminiSessionKind.GroupPersonal => $"群个人 {(long)groupId}/{(long)userId}",
+            _                               => $"好友私聊 {(long)userId}"
         };
 
     // 本轮未产生回复：释放会话与冷却占用，不计入轮数也不开始冷却。

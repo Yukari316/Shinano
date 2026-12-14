@@ -205,7 +205,7 @@ public sealed class GeminiAgentToolView
     /// <summary>是否为只读工具；false 表示可能产生外部副作用。</summary>
     public required bool IsReadOnly { get; init; }
 
-    /// <summary>适用会话范围标识（<c>groupShared</c>、<c>groupPersonal</c>、<c>private</c>）。</summary>
+    /// <summary>适用会话范围标识（<c>group</c>、<c>private</c>）。</summary>
     public required string[] AllowedSessions { get; init; }
 }
 

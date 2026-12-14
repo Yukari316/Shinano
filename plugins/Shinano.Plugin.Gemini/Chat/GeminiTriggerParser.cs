@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using Shinano.Framework.Plugins;
 using Sora.Entities.Message;
 using Sora.Entities.Segments;
 
@@ -40,7 +39,7 @@ public static class GeminiTriggerParser
         if (index >= body.Count)
             return null;
 
-        AgentSessionKind sessionKind;
+        GeminiSessionKind sessionKind;
         switch (body[index])
         {
             case MentionAllSegment:
@@ -60,14 +59,14 @@ public static class GeminiTriggerParser
                 if (!StartsWithPrefix(personalText.Text, prefix, out string personalRemainder))
                     return null;
 
-                sessionKind = AgentSessionKind.GroupPersonal;
+                sessionKind = GeminiSessionKind.GroupPersonal;
                 return BuildMatch(body, sessionKind, index, personalRemainder, resolveMemberName);
 
             case TextSegment text:
                 if (!StartsWithPrefix(text.Text, prefix, out string sharedRemainder))
                     return null;
 
-                sessionKind = isGroup ? AgentSessionKind.GroupShared : AgentSessionKind.Private;
+                sessionKind = isGroup ? GeminiSessionKind.GroupShared : GeminiSessionKind.Private;
                 return BuildMatch(body, sessionKind, index, sharedRemainder, resolveMemberName);
 
             case ImageSegment:
@@ -80,7 +79,7 @@ public static class GeminiTriggerParser
                 if (!StartsWithPrefix(afterImageText.Text, prefix, out string afterImageRemainder))
                     return null;
 
-                sessionKind = isGroup ? AgentSessionKind.GroupShared : AgentSessionKind.Private;
+                sessionKind = isGroup ? GeminiSessionKind.GroupShared : GeminiSessionKind.Private;
                 return BuildMatch(body, sessionKind, index, afterImageRemainder, resolveMemberName);
 
             default:
@@ -149,7 +148,7 @@ public static class GeminiTriggerParser
 
     private static GeminiTriggerMatch BuildMatch(
         MessageBody          body,
-        AgentSessionKind     sessionKind,
+        GeminiSessionKind    sessionKind,
         int                  prefixSegmentIndex,
         string               firstRemainder,
         Func<long, string?>? resolveMemberName)
@@ -256,7 +255,7 @@ public static class GeminiTriggerParser
 public sealed class GeminiTriggerMatch
 {
     /// <summary>目标会话类型（群共享、群内个人或好友私聊）。</summary>
-    public required AgentSessionKind SessionKind { get; init; }
+    public required GeminiSessionKind SessionKind { get; init; }
 
     /// <summary>去掉前缀并保留正文中后段 <c>@</c> 标识后的文本。</summary>
     public required string AfterPrefix { get; init; }

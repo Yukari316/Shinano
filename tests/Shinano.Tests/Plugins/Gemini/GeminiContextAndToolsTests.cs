@@ -53,13 +53,13 @@ public sealed class GeminiContextAndToolsTests
         MessageBody atBot = new([new MentionSegment { Target = BOT_ID }, new TextSegment { Text = " #单独问个问题" }]);
         GeminiTriggerMatch? personal = GeminiTriggerParser.TryParse(atBot, isGroup: true, BOT_ID, "#");
         Assert.NotNull(personal);
-        Assert.Equal(AgentSessionKind.GroupPersonal, personal.SessionKind);
+        Assert.Equal(GeminiSessionKind.GroupPersonal, personal.SessionKind);
         Assert.Equal("单独问个问题", personal.AfterPrefix);
 
         MessageBody replyAtBot = new([new ReplySegment { TargetId = 11 }, new MentionSegment { Target = BOT_ID }, new TextSegment { Text = " #结合引用单独问" }]);
         GeminiTriggerMatch? replyPersonal = GeminiTriggerParser.TryParse(replyAtBot, isGroup: true, BOT_ID, "#");
         Assert.NotNull(replyPersonal);
-        Assert.Equal(AgentSessionKind.GroupPersonal, replyPersonal.SessionKind);
+        Assert.Equal(GeminiSessionKind.GroupPersonal, replyPersonal.SessionKind);
         Assert.Equal("结合引用单独问", replyPersonal.AfterPrefix);
 
         // [@bot][@他人][#消息] 不符合个人会话触发格式，忽略。
@@ -73,7 +73,7 @@ public sealed class GeminiContextAndToolsTests
         MessageBody imgShared = new([new ImageSegment { FileUri = "https://example.invalid/a.png" }, new TextSegment { Text = "#看图" }]);
         GeminiTriggerMatch? imgMatch = GeminiTriggerParser.TryParse(imgShared, isGroup: true, BOT_ID, "#");
         Assert.NotNull(imgMatch);
-        Assert.Equal(AgentSessionKind.GroupShared, imgMatch.SessionKind);
+        Assert.Equal(GeminiSessionKind.GroupShared, imgMatch.SessionKind);
         Assert.Equal("看图", imgMatch.AfterPrefix);
 
         // [引用][#消息] 与 [引用][#消息][@他人] 进入群共享会话，且保留被 @ 成员名称与 QQ 号。
@@ -85,14 +85,14 @@ public sealed class GeminiContextAndToolsTests
         ]);
         GeminiTriggerMatch? shared = GeminiTriggerParser.TryParse(replySharedWithAt, isGroup: true, BOT_ID, "#", ResolveName);
         Assert.NotNull(shared);
-        Assert.Equal(AgentSessionKind.GroupShared, shared.SessionKind);
+        Assert.Equal(GeminiSessionKind.GroupShared, shared.SessionKind);
         Assert.Equal($"帮我总结一下 @群友B(QQ:{USER_B}) 刚才说了啥", shared.AfterPrefix);
         Assert.Equal([USER_B], shared.MentionedUserIds);
 
         // 清空命令区分群共享与群个人。
         GeminiTriggerMatch? sharedReset = GeminiTriggerParser.TryParse(new MessageBody("#新对话"), isGroup: true, BOT_ID, "#");
         Assert.NotNull(sharedReset);
-        Assert.Equal(AgentSessionKind.GroupShared, sharedReset.SessionKind);
+        Assert.Equal(GeminiSessionKind.GroupShared, sharedReset.SessionKind);
         Assert.True(sharedReset.IsResetCommand);
 
         GeminiTriggerMatch? personalReset = GeminiTriggerParser.TryParse(
@@ -101,7 +101,7 @@ public sealed class GeminiContextAndToolsTests
             BOT_ID,
             "#");
         Assert.NotNull(personalReset);
-        Assert.Equal(AgentSessionKind.GroupPersonal, personalReset.SessionKind);
+        Assert.Equal(GeminiSessionKind.GroupPersonal, personalReset.SessionKind);
         Assert.True(personalReset.IsResetCommand);
 
         // 归档段 JSON 识别个人对话触发消息。
@@ -119,9 +119,9 @@ public sealed class GeminiContextAndToolsTests
         TimeSpan timeout = TimeSpan.FromMinutes(30);
 
         // 群共享会话按群加锁：A 生成中时 B 发共享消息被阻塞，但 B 可以同时发群个人消息。
-        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupShared, GROUP_ID, USER_A, maxTurns: 10, timeout, out GeminiTurnLease shared1));
-        Assert.False(store.TryBeginTurn(AgentSessionKind.GroupShared, GROUP_ID, USER_B, maxTurns: 10, timeout, out _));
-        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupPersonal, GROUP_ID, USER_B, maxTurns: 5, timeout, out GeminiTurnLease personalB));
+        Assert.True(store.TryBeginTurn(GeminiSessionKind.GroupShared, GROUP_ID, USER_A, maxTurns: 10, timeout, out GeminiTurnLease shared1));
+        Assert.False(store.TryBeginTurn(GeminiSessionKind.GroupShared, GROUP_ID, USER_B, maxTurns: 10, timeout, out _));
+        Assert.True(store.TryBeginTurn(GeminiSessionKind.GroupPersonal, GROUP_ID, USER_B, maxTurns: 5, timeout, out GeminiTurnLease personalB));
         store.AbortTurn(personalB);
 
         // 失败中止不推进水位线。
@@ -129,7 +129,7 @@ public sealed class GeminiContextAndToolsTests
         Assert.Null(store.GetHistoryWatermark(GROUP_ID));
 
         // 成功后写入水位线与已消费消息集合，第 2 轮由 B 续聊继承同一份上下文与水位线。
-        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupShared, GROUP_ID, USER_A, maxTurns: 10, timeout, out GeminiTurnLease sharedCommit));
+        Assert.True(store.TryBeginTurn(GeminiSessionKind.GroupShared, GROUP_ID, USER_A, maxTurns: 10, timeout, out GeminiTurnLease sharedCommit));
         ChatArchiveCursor wm1 = new()
         {
             SentAt = new DateTimeOffset(2026, 12, 10, 8, 0, 10, TimeSpan.Zero),
@@ -137,7 +137,7 @@ public sealed class GeminiContextAndToolsTests
         };
         store.CommitTurn(sharedCommit, "v1_shared_1", turnTotalTokens: 1000, newHistoryWatermark: wm1, consumedMessageIds: [100, 101]);
 
-        Assert.True(store.TryBeginTurn(AgentSessionKind.GroupShared, GROUP_ID, USER_B, maxTurns: 10, timeout, out GeminiTurnLease shared2));
+        Assert.True(store.TryBeginTurn(GeminiSessionKind.GroupShared, GROUP_ID, USER_B, maxTurns: 10, timeout, out GeminiTurnLease shared2));
         Assert.Equal(2, shared2.TurnNumber);
         Assert.Equal("v1_shared_1", shared2.PreviousInteractionId);
         Assert.Equal(wm1, shared2.PreviousHistoryWatermark);
@@ -215,7 +215,7 @@ public sealed class GeminiContextAndToolsTests
                 Description      = "只读查询",
                 ParametersSchema = new JsonObject { ["type"] = "object" },
                 IsReadOnly       = true,
-                AllowedSessions  = AgentSessionKind.GroupShared,
+                AllowedSessions  = AgentSessionKind.Group,
                 ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
             });
         registry.Register(
@@ -231,7 +231,6 @@ public sealed class GeminiContextAndToolsTests
                 Description      = "所属插件停用后保留显示",
                 ParametersSchema = new JsonObject { ["type"] = "object" },
                 IsReadOnly       = true,
-                AllowedSessions  = AgentSessionKind.All,
                 ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
             });
         registry.Register(
@@ -246,7 +245,7 @@ public sealed class GeminiContextAndToolsTests
                 Description      = "需要管理员手动添加",
                 ParametersSchema = new JsonObject { ["type"] = "object" },
                 IsReadOnly       = false,
-                AllowedSessions  = AgentSessionKind.GroupShared | AgentSessionKind.Private,
+                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
                 ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
             });
 
@@ -264,18 +263,100 @@ public sealed class GeminiContextAndToolsTests
                     && item.Version == "1.3.0"
                     && item.PluginEnabled
                     && item.HostEnabled
-                    && item.AllowedSessions.SequenceEqual(["groupShared"]));
+                    && item.AllowedSessions.SequenceEqual(["group"]));
         Assert.Contains(
             view.EnabledTools,
             item => item.Name == "ro_disabled_plugin"
                     && item.Version == "2.1.0-beta"
                     && !item.PluginEnabled
-                    && item.HostEnabled);
+                    && item.HostEnabled
+                    && item.AllowedSessions.SequenceEqual(["group", "private"]));
         GeminiAgentToolView sideEffect = Assert.Single(view.AvailableToAdd);
         Assert.Equal("side_effect_tool", sideEffect.Name);
         Assert.Equal("2.0.0", sideEffect.Version);
         Assert.False(sideEffect.IsReadOnly);
         Assert.False(sideEffect.HostEnabled);
+        Assert.Equal(["group", "private"], sideEffect.AllowedSessions);
+    }
+
+    [Fact]
+    public void MessageHandler_SelectActiveTools_EnablesToolsAcrossGroupSharedAndPersonalContexts()
+    {
+        HostAgentToolRegistry registry = new();
+        registry.Register(
+            "gemini",
+            "Gemini",
+            "1.0.0",
+            () => true,
+            new AgentToolDefinition
+            {
+                Name             = GeminiGroupHistoryTool.TOOL_NAME,
+                DisplayName      = "拉取当前群聊记录",
+                Description      = "仅限群聊使用",
+                ParametersSchema = new JsonObject { ["type"] = "object" },
+                IsReadOnly       = true,
+                AllowedSessions  = AgentSessionKind.Group,
+                ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
+            });
+        // 新增工具不显式指定 AllowedSessions 时默认同时适用于群聊与私聊。
+        registry.Register(
+            "demo",
+            "演示插件",
+            "1.0.0",
+            () => true,
+            new AgentToolDefinition
+            {
+                Name             = "new_default_readonly_tool",
+                DisplayName      = "新只读工具",
+                Description      = "默认全会话启用",
+                ParametersSchema = new JsonObject { ["type"] = "object" },
+                IsReadOnly       = true,
+                ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
+            });
+        registry.Register(
+            "demo",
+            "演示插件",
+            "1.0.0",
+            () => true,
+            new AgentToolDefinition
+            {
+                Name             = "new_side_effect_tool",
+                DisplayName      = "新副作用工具",
+                Description      = "默认关闭",
+                ParametersSchema = new JsonObject { ["type"] = "object" },
+                IsReadOnly       = false,
+                ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Success("ok"))
+            });
+
+        GeminiToolSettingsStore settings = new(new StubToolContext(registry), NullLogger<GeminiToolSettingsStore>.Instance);
+        IReadOnlyList<RegisteredAgentTool> available = registry.GetAvailableTools();
+
+        IReadOnlyList<RegisteredAgentTool> groupSharedTools = GeminiMessageHandler.SelectActiveTools(
+            GeminiSessionKind.GroupShared,
+            settings.ToolCallEnabled,
+            available,
+            settings.IsToolEnabled);
+        IReadOnlyList<RegisteredAgentTool> groupPersonalTools = GeminiMessageHandler.SelectActiveTools(
+            GeminiSessionKind.GroupPersonal,
+            settings.ToolCallEnabled,
+            available,
+            settings.IsToolEnabled);
+        IReadOnlyList<RegisteredAgentTool> privateTools = GeminiMessageHandler.SelectActiveTools(
+            GeminiSessionKind.Private,
+            settings.ToolCallEnabled,
+            available,
+            settings.IsToolEnabled);
+        IReadOnlyList<RegisteredAgentTool> disabledTools = GeminiMessageHandler.SelectActiveTools(
+            GeminiSessionKind.GroupPersonal,
+            toolCallEnabled: false,
+            available,
+            settings.IsToolEnabled);
+
+        string[] expectedGroupTools = [GeminiGroupHistoryTool.TOOL_NAME, "new_default_readonly_tool"];
+        Assert.Equal<string>(expectedGroupTools, groupSharedTools.Select(tool => tool.Definition.Name));
+        Assert.Equal<string>(expectedGroupTools, groupPersonalTools.Select(tool => tool.Definition.Name));
+        Assert.Equal<string>(["new_default_readonly_tool"], privateTools.Select(tool => tool.Definition.Name));
+        Assert.Empty(disabledTools);
     }
 
     [Fact]
@@ -371,53 +452,55 @@ public sealed class GeminiContextAndToolsTests
             CancellationToken.None);
         Assert.Empty(turn2Empty.Messages);
 
-        // 3. 非群共享会话拒绝调用工具。
+        Assert.Equal(AgentSessionKind.Group, tool.CreateDefinition().AllowedSessions);
+
+        // 3. 好友私聊（无群号）拒绝调用工具。
         using JsonDocument beforeArgs = JsonDocument.Parse("""{"mode":"before","limit":30}""");
         AgentToolResult denied = await tool.ExecuteAsync(
             new AgentToolInvocationContext
             {
-                SessionKind = AgentSessionKind.GroupPersonal,
-                GroupId     = GROUP_ID,
+                SessionKind = AgentSessionKind.Private,
+                GroupId     = 0,
                 SenderId    = USER_A,
-                TurnId      = "personal-turn"
+                TurnId      = "private-turn"
             },
             beforeArgs.RootElement,
             CancellationToken.None);
         Assert.True(denied.IsError);
 
-        // 4. 群共享会话连续翻页：单次上限 30 条，单轮累计硬上限 100 条（30 + 30 + 30 + 10 = 100，第 5 次提示达上限）。
+        // 4. 群聊会话连续翻页：单次上限 30 条，单轮累计硬上限 100 条（30 + 30 + 30 + 10 = 100，第 5 次提示达上限）。
         using IDisposable turnScope = tracker.BeginTurn(
             "shared-turn-1",
             turn1Draft.OldestCursor,
             turn1Draft.Messages.Select(m => m.MessageId),
             names);
-        AgentToolInvocationContext sharedCtx = new()
+        AgentToolInvocationContext groupCtx = new()
         {
-            SessionKind      = AgentSessionKind.GroupShared,
+            SessionKind      = AgentSessionKind.Group,
             GroupId          = GROUP_ID,
             SenderId         = USER_A,
             TriggerMessageId = 9999,
             TurnId           = "shared-turn-1"
         };
 
-        AgentToolResult call1 = await tool.ExecuteAsync(sharedCtx, beforeArgs.RootElement, CancellationToken.None);
+        AgentToolResult call1 = await tool.ExecuteAsync(groupCtx, beforeArgs.RootElement, CancellationToken.None);
         Assert.False(call1.IsError);
         Assert.Contains("返回 30 条", call1.Text);
         Assert.Contains("剩余可拉取额度 70 条", call1.Text);
 
-        AgentToolResult call2 = await tool.ExecuteAsync(sharedCtx, beforeArgs.RootElement, CancellationToken.None);
+        AgentToolResult call2 = await tool.ExecuteAsync(groupCtx, beforeArgs.RootElement, CancellationToken.None);
         Assert.Contains("返回 30 条", call2.Text);
         Assert.Contains("剩余可拉取额度 40 条", call2.Text);
 
-        AgentToolResult call3 = await tool.ExecuteAsync(sharedCtx, beforeArgs.RootElement, CancellationToken.None);
+        AgentToolResult call3 = await tool.ExecuteAsync(groupCtx, beforeArgs.RootElement, CancellationToken.None);
         Assert.Contains("返回 30 条", call3.Text);
         Assert.Contains("剩余可拉取额度 10 条", call3.Text);
 
-        AgentToolResult call4 = await tool.ExecuteAsync(sharedCtx, beforeArgs.RootElement, CancellationToken.None);
+        AgentToolResult call4 = await tool.ExecuteAsync(groupCtx, beforeArgs.RootElement, CancellationToken.None);
         Assert.Contains("返回 10 条", call4.Text);
         Assert.Contains("剩余可拉取额度 0 条", call4.Text);
 
-        AgentToolResult call5 = await tool.ExecuteAsync(sharedCtx, beforeArgs.RootElement, CancellationToken.None);
+        AgentToolResult call5 = await tool.ExecuteAsync(groupCtx, beforeArgs.RootElement, CancellationToken.None);
         Assert.False(call5.IsError);
         Assert.Contains("累计拉取上限（100 条）", call5.Text);
 
@@ -427,7 +510,7 @@ public sealed class GeminiContextAndToolsTests
         AgentToolResult aroundRes = await tool.ExecuteAsync(
             new AgentToolInvocationContext
             {
-                SessionKind      = AgentSessionKind.GroupShared,
+                SessionKind      = AgentSessionKind.Group,
                 GroupId          = GROUP_ID,
                 SenderId         = USER_A,
                 TriggerMessageId = 9999,
@@ -437,6 +520,30 @@ public sealed class GeminiContextAndToolsTests
             CancellationToken.None);
         Assert.False(aroundRes.IsError);
         Assert.Contains("msg:1119", aroundRes.Text);
+
+        // 6. 群内个人上下文（无自动历史、初始游标为空）同样支持按需拉取与连续翻页，且继续排除 @Bot 个人私密对话。
+        using IDisposable personalTurnScope = tracker.BeginTurn("personal-group-turn", oldestCursor: null, [9997], names);
+        AgentToolInvocationContext personalGroupCtx = new()
+        {
+            SessionKind      = AgentSessionKind.Group,
+            GroupId          = GROUP_ID,
+            SenderId         = USER_B,
+            TriggerMessageId = 9997,
+            TurnId           = "personal-group-turn"
+        };
+        using JsonDocument personalPageArgs = JsonDocument.Parse("""{"mode":"before","limit":15}""");
+        AgentToolResult personalPage1 = await tool.ExecuteAsync(personalGroupCtx, personalPageArgs.RootElement, CancellationToken.None);
+        Assert.False(personalPage1.IsError);
+        Assert.Contains("返回 15 条", personalPage1.Text);
+        Assert.Contains("剩余可拉取额度 85 条", personalPage1.Text);
+        Assert.Contains("msg:1120", personalPage1.Text);
+        Assert.DoesNotContain("msg:1118", personalPage1.Text);
+
+        AgentToolResult personalPage2 = await tool.ExecuteAsync(personalGroupCtx, personalPageArgs.RootElement, CancellationToken.None);
+        Assert.False(personalPage2.IsError);
+        Assert.Contains("返回 15 条", personalPage2.Text);
+        Assert.Contains("剩余可拉取额度 70 条", personalPage2.Text);
+        Assert.DoesNotContain("msg:1120", personalPage2.Text);
     }
 
     [Fact]
@@ -544,7 +651,7 @@ public sealed class GeminiContextAndToolsTests
             [echoTool, boomTool],
             new AgentToolInvocationContext
             {
-                SessionKind = AgentSessionKind.GroupShared,
+                SessionKind = AgentSessionKind.Group,
                 GroupId     = GROUP_ID,
                 SenderId    = USER_A,
                 TurnId      = "t1"
@@ -625,6 +732,7 @@ public sealed class GeminiContextAndToolsTests
         AgentToolSnapshot rwSnap = Assert.Single(snapshots, s => s.Name == "sample_write_tool");
         Assert.Equal("1.4.2", roSnap.Version);
         Assert.True(roSnap.EffectiveEnabled);
+        Assert.Equal(["group", "private"], roSnap.AllowedSessions);
         Assert.Equal("gemini", Assert.Single(roSnap.Consumers).PluginId);
         Assert.True(roSnap.Consumers[0].PluginEnabled);
         Assert.Equal("0.9.0", rwSnap.Version);

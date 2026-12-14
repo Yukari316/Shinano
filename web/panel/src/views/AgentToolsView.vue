@@ -6,8 +6,7 @@ import PageToolbar from '../components/PageToolbar.vue'
 import type { AgentSessionScope, AgentToolSnapshot } from '../types'
 
 const SESSION_LABELS: Record<AgentSessionScope, string> = {
-  groupShared: '群共享',
-  groupPersonal: '群个人',
+  group: '群聊',
   private: '私聊'
 }
 

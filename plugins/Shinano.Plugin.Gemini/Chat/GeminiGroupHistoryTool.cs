@@ -8,7 +8,7 @@ namespace Shinano.Plugin.Gemini.Chat;
 
 /// <summary>
 /// Gemini 插件内置的只读 Agent 工具（<c>gemini_fetch_group_history</c>）：
-/// 仅在群共享会话中暴露且严格限定查询当前群归档记录，支持按游标往前翻页、按发言者查最近发言、
+/// 在群聊会话（含群共享与群内个人上下文）中暴露且严格限定查询当前群归档记录，支持按游标往前翻页、按发言者查最近发言、
 /// 按消息 ID 或某人最新发言锚点拉取前后上下文。单次上限 30 条、单轮提问累计上限 100 条。
 /// </summary>
 public sealed class GeminiGroupHistoryTool
@@ -50,7 +50,7 @@ public sealed class GeminiGroupHistoryTool
             Description      = "查询当前群聊的历史聊天记录（含文字、图片与表情包，已排除 Bot 自身与个人私密对话）。支持往前翻页、按发言者 QQ 号查询最近发言、按消息 ID 或某人最新发言拉取前后上下文。",
             ParametersSchema = BuildParametersSchema(),
             IsReadOnly       = true,
-            AllowedSessions  = AgentSessionKind.GroupShared,
+            AllowedSessions  = AgentSessionKind.Group,
             ExecuteAsync     = ExecuteAsync
         };
 
@@ -60,8 +60,8 @@ public sealed class GeminiGroupHistoryTool
         JsonElement                arguments,
         CancellationToken          cancellationToken)
     {
-        if (context.SessionKind != AgentSessionKind.GroupShared || context.GroupId <= 0)
-            return AgentToolResult.Failure("仅在群聊共享会话中允许拉取当前群聊记录");
+        if (context.SessionKind != AgentSessionKind.Group || context.GroupId <= 0)
+            return AgentToolResult.Failure("仅在群聊会话中允许拉取当前群聊记录");
 
         TurnHistoryState? turnState = _tracker.TryGet(context.TurnId);
         int remainingTurnBudget = turnState?.RemainingBudget(MAX_TURN_MESSAGES) ?? MAX_TURN_MESSAGES;
