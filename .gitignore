@@ -237,7 +237,6 @@ __pycache__/
 # ---- Shinano Project Specific ----
 
 # Agent
-agent_tmp/
 .claude/
 
 # 部署数据目录（部署配置、机密、插件暂存）与运行日志

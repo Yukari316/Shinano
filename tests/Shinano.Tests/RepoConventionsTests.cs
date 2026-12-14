@@ -18,7 +18,6 @@ public sealed partial class RepoConventionsTests
         ".git",
         ".idea",
         ".vs",
-        "agent_tmp",
         "artifacts",
         "bin",
         "node_modules",
