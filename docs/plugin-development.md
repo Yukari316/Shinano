@@ -138,12 +138,14 @@ dotnet build Shinano.slnx
 | `Fonts` / `Images` | 公共字体与统一风格的消息图片（第 9 节） |
 | `Browser` / `Tools` | 无头浏览器与 ffmpeg（第 9 节） |
 | `Notices` | 通知全部 Super User（第 9 节） |
+| `ChatArchive` | 当前机器人账号的只读聊天记录与聊天媒体查询（第 9 节） |
+| `AgentTools` | 跨插件 Agent 工具登记、消费策略上报与发现（第 9 节） |
 | `Config<T>()` / `Secrets<T>()` | 配置与机密（第 6 节） |
 | `DataDirectory` | 部署数据目录的绝对路径。只供需要管理外部程序及其数据的插件使用，且只使用约定给自己的子目录。 |
 | `TimeZone` | 部署配置的时区。按日计数、在卡片中显示时间等与日期有关的业务都用它，不用机器本地时区（`TimeProvider.GetLocalNow`）；有固定时区语义的数据除外。 |
 | `OnEnabledChanged(Action<bool>)` | 启停回调。只供必须随启停管理外部进程的插件使用，只能在 `InitializeAsync` 中登记。 |
 
-`Events.Subscribe`、`Scheduler.Register`、`Panel.UsePage` 和 `OnEnabledChanged` 都只能在 `InitializeAsync` 中调用。
+`Events.Subscribe`、`Scheduler.Register`、`Panel.UsePage`、`AgentTools.Register`、`AgentTools.RegisterConsumer` 和 `OnEnabledChanged` 都只能在 `InitializeAsync` 中调用。
 
 在 `InitializeAsync` 中需要使用容器里的服务时，可以在 `ConfigureServices` 里用 `RegisterBuildCallback` 取得容器，这样与指令组共用同一批单例：
 
@@ -500,7 +502,7 @@ RustFS 经 S3 协议访问，bucket 名为 `<部署前缀>-<用途>`。插件有
 - 插件的持久媒体引用；
 - 声明的全部 bucket；
 - 声明的表与结构版本记录；
-- 配置与启用状态；
+- 配置、启用状态与该插件提供工具的宿主全局状态（`agent_tool_state`）；
 - 机密文件；
 - 浏览器用户目录。
 
@@ -557,6 +559,15 @@ RustFS 经 S3 协议访问，bucket 名为 `<部署前缀>-<用途>`。插件有
   - 返回含 ffmpeg、ffprobe、ffplay 的目录。
   - 首次调用时解析；自动下载模式下可能要下载约 200 MB。
   - 失败不缓存，下次调用重新解析；不可用时抛出 `InvalidOperationException`。
+- **只读聊天归档** `ChatArchive`：
+  - 直查当前机器人账号的 PostgreSQL 归档表与 RustFS `<prefix>-chat` bucket，不依赖协议端历史接口；
+  - 提供按游标翻页（`QueryGroupMessagesAsync`）、按消息 ID 锚点取前后上下文（`GetGroupMessagesAroundAsync`）、查某成员最新消息（`FindLatestGroupMessageAsync`）以及按聊天媒体 ID 读取媒体流（`OpenMediaAsync`）；
+  - RustFS 不可用、记录不存在或媒体已过期时返回 null，不中断上层业务。
+- **跨插件 Agent 工具** `AgentTools`：
+  - 业务插件在 `InitializeAsync` 中调用 `Register(AgentToolDefinition)` 登记全局唯一的工具（声明工具名、可选独立 `Version`——未填时继承 `plugin.json` 版本、显示名、说明、参数 JSON Schema、只读/副作用标记 `IsReadOnly`、适用会话范围 `AllowedSessions` 与执行回调）；
+  - `AllowedSessions`（`AgentSessionKind`）仅按群聊（`Group`）与好友私聊（`Private`）划分，默认 `All`（群聊同时覆盖群共享上下文与群内个人隔离上下文）；
+  - 宿主在全局表 `agent_tool_state` 持久化各工具的全局开关（只读工具首次发现默认启用，有副作用工具默认停用），只有提供方插件与宿主开关同时启用时才经 `GetAvailableTools()` 暴露；
+  - 消费方插件（如 Gemini）在 `InitializeAsync` 中调用 `RegisterConsumer` 上报启用策略，供管理面板「Agent 工具」页展示使用关系，并通过 `GetAvailableTools()` / `GetRegisteredTools()` 发现和展示工具。
 
 **文案约定**：Bot 在聊天中的回复写给群友看，不写错误码与技术细节，这些写进日志。面板、日志和通知卡片面向管理员，保持清楚直白。
 
@@ -603,6 +614,7 @@ RustFS 经 S3 协议访问，bucket 名为 `<部署前缀>-<用途>`。插件有
   - 有人问：账号 schema 的表、持久媒体、专有页面；
   - Hso：插件独立 bucket、后台任务、审核页面；
   - B站订阅：浏览器服务、机密、框架卡片；
-  - NB2Bridge：启停回调、ffmpeg、`CallMilkyAsync`。
+  - NB2Bridge：启停回调、ffmpeg、`CallMilkyAsync`；
+  - Gemini 对话：专有页面、机密、长文卡片分页渲染、只读聊天归档与 Agent 工具登记/消费。
 
   每个插件目录下的 `AGENTS.md` 记录了它的业务规则。
