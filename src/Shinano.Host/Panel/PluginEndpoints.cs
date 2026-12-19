@@ -92,11 +92,16 @@ internal static class PluginEndpoints
         PanelResults.Error(StatusCodes.Status409Conflict, $"机密文件 secrets/{id}.json 的内容与插件的机密类型不兼容，请检查或删除该文件");
 
     // 只在插件启用且登记了页面时提供 web/ 下的文件，路径不能越出 web/。
-    internal static IResult ServeWebFile(string id, string path, PluginRuntime plugins)
+    // 插件入口文件名不带内容哈希，要求浏览器每次按最后修改时间向服务端验证，避免同版本重编或热更新后沿用旧缓存。
+    internal static IResult ServeWebFile(string id, string path, PluginRuntime plugins, HttpContext context)
     {
         if (plugins.FindActivePage(id)?.ResolveWebFile(path) is not { } file) return Results.NotFound();
 
+        context.Response.Headers.CacheControl = "no-cache";
         string contentType = ContentTypes.TryGetContentType(file, out string? type) ? type : "application/octet-stream";
-        return Results.File(file, contentType);
+        DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+        long wholeSecondTicks = writeUtc.Ticks - (writeUtc.Ticks % TimeSpan.TicksPerSecond);
+        DateTimeOffset lastModified = new(wholeSecondTicks, TimeSpan.Zero);
+        return Results.File(file, contentType, lastModified: lastModified);
     }
 }

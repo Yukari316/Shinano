@@ -783,32 +783,34 @@ onBeforeUnmount(() => {
         Tool Call 总开关已关闭，当前不会向模型暴露下方工具。
       </p>
 
-      <div v-if="toolsState && toolsState.enabledTools.length > 0" class="flex flex-col gap-2">
+      <div v-if="toolsState && toolsState.enabledTools.length > 0" class="flex flex-col gap-2.5">
         <div
           v-for="tool in toolsState.enabledTools"
           :key="tool.name"
-          class="flex flex-wrap items-start gap-3 rounded-box bg-base-200 px-4 py-3 text-sm"
+          class="flex items-start justify-between gap-4 rounded-box bg-base-200 px-4 py-3 text-sm"
           :class="{ 'opacity-65': !tool.pluginEnabled || !tool.hostEnabled || !toolsState.toolCallEnabled }"
         >
-          <div class="flex min-w-0 flex-1 flex-col gap-1">
+          <div class="flex min-w-0 flex-1 flex-col gap-1.5">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">{{ tool.displayName }}</span>
-              <span class="font-mono text-xs opacity-60">{{ tool.name }}</span>
-              <span v-if="tool.version" class="text-xs opacity-60 tabular-nums">v{{ tool.version }}</span>
-              <span class="badge badge-xs badge-ghost">{{ tool.pluginName }}</span>
               <span class="badge badge-xs" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
                 {{ tool.isReadOnly ? '只读' : '有副作用' }}
-              </span>
-              <span v-for="scope in tool.allowedSessions" :key="scope" class="badge badge-xs badge-ghost">
-                {{ formatSessionScope(scope) }}
               </span>
               <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline">所属插件已停用</span>
               <span v-if="!tool.hostEnabled" class="badge badge-xs badge-error badge-outline">宿主已停用</span>
             </div>
-            <p class="text-xs opacity-70 [overflow-wrap:anywhere]">{{ tool.description }}</p>
+            <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs opacity-65">
+              <span class="font-mono">{{ tool.name }}</span>
+              <span v-if="tool.version" class="tabular-nums">v{{ tool.version }}</span>
+              <span>· {{ tool.pluginName }}</span>
+              <span v-if="tool.allowedSessions.length > 0">
+                · 适用：{{ tool.allowedSessions.map(formatSessionScope).join(' / ') }}
+              </span>
+            </div>
+            <p class="text-xs leading-relaxed opacity-75 [overflow-wrap:anywhere]">{{ tool.description }}</p>
           </div>
           <button
-            class="btn btn-ghost btn-xs ml-auto text-error"
+            class="btn btn-ghost btn-xs shrink-0 text-error"
             :disabled="toolsSaving"
             @click="setToolEnabled(tool, false)"
           >
@@ -1288,64 +1290,69 @@ onBeforeUnmount(() => {
         aria-labelledby="gemini-tool-modal-title"
         @click.self="toolModalOpen = false"
       >
-        <div class="modal-box flex max-h-[80vh] w-11/12 max-w-2xl flex-col gap-3">
-          <header class="flex items-center gap-2">
+        <div class="modal-box flex max-h-[82vh] w-11/12 max-w-3xl flex-col gap-4">
+          <header class="flex shrink-0 items-center gap-2">
             <h3 id="gemini-tool-modal-title" class="text-lg font-semibold">添加 Agent 工具</h3>
+            <span v-if="toolsState" class="badge badge-sm badge-ghost tabular-nums">
+              可添加 {{ filteredAvailableTools.length }} 项
+            </span>
             <button class="btn btn-ghost btn-sm btn-square ml-auto" aria-label="关闭" @click="toolModalOpen = false">
               <PhX class="size-4" />
             </button>
           </header>
-          <p class="text-xs opacity-70">
+          <p class="shrink-0 text-xs leading-relaxed opacity-70">
             展示当前尚未在 Gemini 中启用的已登记工具；标记「有副作用」的工具可能主动发消息或修改数据，请确认后再添加。
           </p>
           <input
             v-model="toolFilter"
-            class="input input-sm w-full"
+            class="input input-sm w-full shrink-0"
             placeholder="按工具名、说明或所属插件筛选"
             aria-label="筛选工具"
           />
-          <div class="min-h-0 flex-1 overflow-y-auto">
+          <div class="min-h-0 flex-1 overflow-y-auto pr-1">
             <div v-if="toolsLoading" class="py-6 text-center">
               <span class="loading loading-spinner loading-sm"></span>
             </div>
             <div v-else-if="filteredAvailableTools.length === 0" class="py-6 text-center text-sm opacity-60">
               {{ (toolsState?.availableToAdd.length ?? 0) === 0 ? '没有更多可添加的工具' : '没有匹配的工具' }}
             </div>
-            <div v-else class="flex flex-col gap-2">
+            <div v-else class="flex flex-col gap-3">
               <div
                 v-for="tool in filteredAvailableTools"
                 :key="tool.name"
-                class="flex flex-wrap items-start gap-3 rounded-box bg-base-200 px-3 py-2.5 text-sm"
+                class="flex items-start justify-between gap-5 rounded-box border border-base-300 bg-base-200 px-4 py-3.5 text-sm"
                 :class="{ 'opacity-65': !tool.pluginEnabled || !tool.hostEnabled }"
               >
-                <div class="flex min-w-0 flex-1 flex-col gap-1">
+                <div class="flex min-w-0 flex-1 flex-col gap-1.5">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="font-medium">{{ tool.displayName }}</span>
-                    <span class="font-mono text-xs opacity-60">{{ tool.name }}</span>
-                    <span v-if="tool.version" class="text-xs opacity-60 tabular-nums">v{{ tool.version }}</span>
-                    <span class="badge badge-xs badge-ghost">{{ tool.pluginName }}</span>
-                    <span class="badge badge-xs" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
+                    <span class="badge badge-xs shrink-0" :class="tool.isReadOnly ? 'badge-success badge-outline' : 'badge-warning'">
                       {{ tool.isReadOnly ? '只读' : '有副作用' }}
                     </span>
-                    <span v-for="scope in tool.allowedSessions" :key="scope" class="badge badge-xs badge-ghost">
-                      {{ formatSessionScope(scope) }}
-                    </span>
-                    <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline">所属插件已停用</span>
-                    <span v-if="!tool.hostEnabled" class="badge badge-xs badge-error badge-outline">宿主已停用</span>
+                    <span v-if="!tool.pluginEnabled" class="badge badge-xs badge-warning badge-outline shrink-0">所属插件已停用</span>
+                    <span v-if="!tool.hostEnabled" class="badge badge-xs badge-error badge-outline shrink-0">宿主已停用</span>
                   </div>
-                  <p class="text-xs opacity-70 [overflow-wrap:anywhere]">{{ tool.description }}</p>
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs opacity-65">
+                    <span class="font-mono">{{ tool.name }}</span>
+                    <span v-if="tool.version" class="tabular-nums">v{{ tool.version }}</span>
+                    <span>· {{ tool.pluginName }}</span>
+                    <span v-if="tool.allowedSessions.length > 0">
+                      · 适用：{{ tool.allowedSessions.map(formatSessionScope).join(' / ') }}
+                    </span>
+                  </div>
+                  <p class="text-xs leading-relaxed opacity-80 [overflow-wrap:anywhere]">{{ tool.description }}</p>
                 </div>
                 <button
-                  class="btn btn-primary btn-xs ml-auto"
+                  class="btn btn-primary btn-sm shrink-0"
                   :disabled="toolsSaving"
                   @click="setToolEnabled(tool, true)"
                 >
-                  <PhPlus class="size-3.5" />添加
+                  <PhPlus class="size-4" />添加
                 </button>
               </div>
             </div>
           </div>
-          <footer class="flex items-center justify-end gap-2">
+          <footer class="flex shrink-0 items-center justify-end gap-2">
             <button class="btn btn-sm" @click="toolModalOpen = false">关闭</button>
           </footer>
         </div>
@@ -1398,8 +1405,8 @@ onBeforeUnmount(() => {
         aria-labelledby="gemini-voice-modal-title"
         @click.self="voiceModalOpen = false"
       >
-        <div class="modal-box flex max-h-[82vh] w-11/12 max-w-2xl flex-col gap-3">
-          <header class="flex items-center gap-2">
+        <div class="modal-box flex max-h-[82vh] w-11/12 max-w-3xl flex-col gap-3">
+          <header class="flex shrink-0 items-center gap-2">
             <h3 id="gemini-voice-modal-title" class="text-lg font-semibold">选择 GPT-SoVITS 音色</h3>
             <span v-if="voicePage" class="badge badge-sm badge-ghost tabular-nums">共 {{ voicePage.total }} 个匹配</span>
             <button
@@ -1415,7 +1422,7 @@ onBeforeUnmount(() => {
             </button>
           </header>
 
-          <div class="flex flex-wrap gap-2">
+          <div class="flex shrink-0 flex-wrap gap-2">
             <input
               v-model="voiceQuery"
               class="input input-sm min-w-48 flex-1"
@@ -1436,9 +1443,9 @@ onBeforeUnmount(() => {
             </select>
           </div>
 
-          <div v-if="voiceError" role="alert" class="alert alert-error py-2 text-xs">{{ voiceError }}</div>
+          <div v-if="voiceError" role="alert" class="alert alert-error shrink-0 py-2 text-xs">{{ voiceError }}</div>
 
-          <div class="min-h-0 flex-1 overflow-y-auto">
+          <div class="min-h-0 flex-1 overflow-y-auto pr-1">
             <div v-if="voiceLoading" class="py-8 text-center">
               <span class="loading loading-spinner loading-sm"></span>
             </div>
