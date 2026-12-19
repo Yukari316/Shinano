@@ -25,6 +25,42 @@ public sealed class QaTests
         Assert.Equal(10001, result.Answer[3].UserId);
     }
 
+    [Fact]
+    public void ParseInline_AcceptsLeadingBotMentionAndRejectsOtherMentions()
+    {
+        UserId botId = new(10000);
+        UserId otherId = new(10001);
+
+        QaParseResult withBotMention = QaRecordingParser.ParseInline(
+            new MessageBody([SegmentBuilder.Mention(botId), Text(" 有人问 今天吃什么 你答 "), SegmentBuilder.Mention(otherId), Text(" 吃饭")]),
+            QaRecordingParser.INLINE_PREFIX,
+            botId);
+        Assert.Equal(QaParseError.None, withBotMention.Error);
+        Assert.Equal("今天吃什么", withBotMention.Question);
+        Assert.Equal([QaPartKind.Mention, QaPartKind.Text], withBotMention.Answer.Select(part => part.Kind));
+        Assert.Equal(10001, withBotMention.Answer[0].UserId);
+        Assert.Equal(" 吃饭", withBotMention.Answer[1].Text);
+
+        Assert.Equal(
+            QaParseError.Malformed,
+            QaRecordingParser.ParseInline(
+                new MessageBody([SegmentBuilder.Mention(otherId), Text(" 有人问 问题 你答 回答")]),
+                QaRecordingParser.INLINE_PREFIX,
+                botId).Error);
+        Assert.Equal(
+            QaParseError.Malformed,
+            QaRecordingParser.ParseInline(
+                new MessageBody([SegmentBuilder.Mention(botId), SegmentBuilder.Mention(otherId), Text(" 有人问 问题 你答 回答")]),
+                QaRecordingParser.INLINE_PREFIX,
+                botId).Error);
+        Assert.Equal(
+            QaParseError.QuestionNotText,
+            QaRecordingParser.ParseInline(
+                new MessageBody([SegmentBuilder.Mention(botId), Text(" 有人问 "), SegmentBuilder.Mention(otherId), Text(" 你答 回答")]),
+                QaRecordingParser.INLINE_PREFIX,
+                botId).Error);
+    }
+
     [Theory]
     [MemberData(nameof(InvalidInline))]
     public void ParseInline_RejectsInvalidMessages(MessageBody body, QaParseError expected) =>

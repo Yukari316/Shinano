@@ -1,6 +1,7 @@
 using Shinano.Plugin.Cheru;
 using Shinano.Plugin.Entertainment;
 using Sora.Core.Enums;
+using Sora.Core.Types;
 using Sora.Entities.Message;
 using Sora.Entities.Segments;
 
@@ -44,9 +45,31 @@ public sealed class EntertainmentAndCheruTests
     [
         new MessageBody("选择苹果还是"),
         new MessageBody("我选择苹果还是香蕉"),
-        new MessageBody([Text("选择苹果还是香蕉"), SegmentBuilder.Mention(new Sora.Core.Types.UserId(10001))]),
+        new MessageBody([Text("选择苹果还是香蕉"), SegmentBuilder.Mention(new UserId(10001))]),
         new MessageBody([ImageA, Text("选择苹果还是香蕉")])
     ];
+
+    [Fact]
+    public void Choice_AcceptsLeadingBotMentionAndRejectsOtherMentions()
+    {
+        UserId botId = new(10000);
+        UserId otherId = new(10001);
+
+        IReadOnlyList<MessageBody>? textOptions = ChoiceParser.Parse(
+            new MessageBody([SegmentBuilder.Mention(botId), Text(" 选择 苹果 还是 香蕉")]),
+            botId);
+        Assert.NotNull(textOptions);
+        Assert.Equal(["苹果", "香蕉"], textOptions.Select(option => option.GetText()));
+
+        IReadOnlyList<MessageBody>? imageOptions = ChoiceParser.Parse(
+            new MessageBody([SegmentBuilder.Mention(botId), Text(" 选择"), ImageA, Text("还是"), ImageB]),
+            botId);
+        Assert.NotNull(imageOptions);
+        Assert.Equal([ImageA, ImageB], imageOptions.Select(option => Assert.Single(option)));
+
+        Assert.Null(ChoiceParser.Parse(new MessageBody([SegmentBuilder.Mention(otherId), Text(" 选择 苹果 还是 香蕉")]), botId));
+        Assert.Null(ChoiceParser.Parse(new MessageBody([SegmentBuilder.Mention(botId), Text(" 选择 苹果 还是 香蕉"), SegmentBuilder.Mention(otherId)]), botId));
+    }
 
     [Theory]
     [InlineData(MemberRole.Owner, MemberRole.Admin, true)]
@@ -80,6 +103,20 @@ public sealed class EntertainmentAndCheruTests
         // 与汉字相连的切噜字不是完整的切噜词，原样保留；长度为奇数时末尾落单的字原样保留。
         Assert.Equal("你好切卟叮", CheruCodec.Decode("你好切卟叮"));
         Assert.Equal("你好铃", CheruCodec.Decode("切哔巴咧蹦噜噼咧巴铃"));
+    }
+
+    [Fact]
+    public void Cheru_PlainTextAfter_AcceptsLeadingBotMentionAndRejectsOtherSegments()
+    {
+        UserId botId = new(10000);
+        UserId otherId = new(10001);
+
+        Assert.Equal("你好", CheruCommands.PlainTextAfter(new MessageBody("切噜一下你好"), 4, botId));
+        Assert.Equal("你好", CheruCommands.PlainTextAfter(new MessageBody([SegmentBuilder.Mention(botId), Text(" 切噜一下你好")]), 4, botId));
+        Assert.Equal("切哔巴", CheruCommands.PlainTextAfter(new MessageBody([SegmentBuilder.Mention(botId), Text(" 切噜~切哔巴")]), 3, botId));
+        Assert.Null(CheruCommands.PlainTextAfter(new MessageBody([SegmentBuilder.Mention(otherId), Text(" 切噜一下你好")]), 4, botId));
+        Assert.Null(CheruCommands.PlainTextAfter(new MessageBody([SegmentBuilder.Mention(botId), Text(" 切噜一下你好"), ImageA]), 4, botId));
+        Assert.Null(CheruCommands.PlainTextAfter(new MessageBody([Text("切噜一下你好"), SegmentBuilder.Mention(botId)]), 4, botId));
     }
 
     private static TextSegment Text(string text) => SegmentBuilder.Text(text);

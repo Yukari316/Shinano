@@ -1,6 +1,7 @@
 using Shinano.Plugin.OnlineCheck;
 using Shinano.Tests.Host.Plugins;
 using Shinano.Tests.Support;
+using Sora.Core.Types;
 using Sora.Entities.Message;
 using Sora.Entities.Segments;
 
@@ -59,5 +60,25 @@ public sealed class OnlineCheckPluginTests
         MessageBody imageOnly = OnlineCheckCommands.StripEchoPrefix(
             new MessageBody([new TextSegment { Text = "echo " }, SegmentBuilder.Image("base64://AA==")]));
         Assert.IsType<ImageSegment>(Assert.Single(imageOnly));
+
+        UserId botId = new(10000);
+        UserId otherId = new(10001);
+        MessageBody withBotMention = OnlineCheckCommands.StripEchoPrefix(
+            new MessageBody([SegmentBuilder.Mention(botId), new TextSegment { Text = " echo hello world" }]),
+            botId);
+        Assert.Equal("hello world", withBotMention.GetText());
+
+        MessageBody withBotMentionAndTrailingMention = OnlineCheckCommands.StripEchoPrefix(
+            new MessageBody([SegmentBuilder.Mention(botId), new TextSegment { Text = " echo hi " }, SegmentBuilder.Mention(otherId)]),
+            botId);
+        Assert.Equal(2, withBotMentionAndTrailingMention.Count);
+        Assert.Equal("hi ", Assert.IsType<TextSegment>(withBotMentionAndTrailingMention[0]).Text);
+        Assert.Equal(otherId, Assert.IsType<MentionSegment>(withBotMentionAndTrailingMention[1]).Target);
+
+        MessageBody withOtherMention = OnlineCheckCommands.StripEchoPrefix(
+            new MessageBody([SegmentBuilder.Mention(otherId), new TextSegment { Text = " echo hello" }]),
+            botId);
+        Assert.Equal(2, withOtherMention.Count);
+        Assert.Equal(otherId, Assert.IsType<MentionSegment>(withOtherMention[0]).Target);
     }
 }

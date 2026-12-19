@@ -72,7 +72,7 @@ public sealed class EntertainmentCommands
         Description = "随机选择")]
     public async ValueTask ChooseAsync(MessageReceivedEvent e)
     {
-        if (ChoiceParser.Parse(e.Message.Body) is not { } options) return;
+        if (ChoiceParser.Parse(e.Message.Body, e.SelfId) is not { } options) return;
         e.IsContinueEventChain = false;
 
         MessageBody reply = new("你的选项有：");

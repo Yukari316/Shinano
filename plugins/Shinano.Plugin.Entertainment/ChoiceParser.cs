@@ -1,3 +1,5 @@
+using Shinano.Framework.Commands;
+using Sora.Core.Types;
 using Sora.Entities.Message;
 using Sora.Entities.Segments;
 
@@ -17,18 +19,21 @@ public static class ChoiceParser
 
     private const int MIN_OPTIONS = 2;
 
-    /// <summary>解析消息。</summary>
+    /// <summary>解析消息；若消息以指向当前 Bot 的 <c>@</c> 开头则先剥离。</summary>
+    /// <param name="body">收到的消息体。</param>
+    /// <param name="selfId">当前 Bot 的账号；为默认值时不剥离前导 <c>@</c>。</param>
     /// <returns>至少两个选项，每个选项是一组可直接发送的消息段；消息不是有效的选择时为 null。</returns>
-    public static IReadOnlyList<MessageBody>? Parse(MessageBody body)
+    public static IReadOnlyList<MessageBody>? Parse(MessageBody body, UserId selfId = default)
     {
-        if (body.Count == 0 || body[0] is not TextSegment first) return null;
-        if (body.Any(segment => segment is not (TextSegment or ImageSegment or FaceSegment))) return null;
+        MessageBody effective = body.StripLeadingSelfMention(selfId);
+        if (effective.Count == 0 || effective[0] is not TextSegment first) return null;
+        if (effective.Any(segment => segment is not (TextSegment or ImageSegment or FaceSegment))) return null;
 
         string head = first.Text.TrimStart();
         if (!head.StartsWith(PREFIX, StringComparison.Ordinal)) return null;
 
         List<List<Segment>> options = [[]];
-        foreach (Segment segment in (Segment[]) [new TextSegment { Text = head[PREFIX.Length..] }, .. body.Skip(1)])
+        foreach (Segment segment in (Segment[]) [new TextSegment { Text = head[PREFIX.Length..] }, .. effective.Skip(1)])
         {
             if (segment is not TextSegment text)
             {

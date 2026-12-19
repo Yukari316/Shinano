@@ -66,13 +66,13 @@ public sealed partial class QaCommands
     [Command(Expressions = ["^有人问[\\s\\S]*你答"], MatchType = MatchType.Regex, SourceScope = MessageSourceScope.Group, Description = "录入有人问")]
     [RequirePermission(MemberRole.Admin)]
     public ValueTask RecordInlineAsync(MessageReceivedEvent e) =>
-        RecordAsync(e, QaMatchType.Full, QaRecordingParser.ParseInline(e.Message.Body, QaRecordingParser.INLINE_PREFIX));
+        RecordAsync(e, QaMatchType.Full, QaRecordingParser.ParseInline(e.Message.Body, QaRecordingParser.INLINE_PREFIX, e.SelfId));
 
     /// <summary>RG有人问…你答…：录入正则词条。</summary>
     [Command(Expressions = ["^RG有人问[\\s\\S]*你答"], MatchType = MatchType.Regex, SourceScope = MessageSourceScope.Group, Description = "录入正则有人问")]
     [RequirePermission(MemberRole.Admin)]
     public ValueTask RecordInlineRegexAsync(MessageReceivedEvent e) =>
-        RecordAsync(e, QaMatchType.Regex, QaRecordingParser.ParseInline(e.Message.Body, QaRecordingParser.INLINE_REGEX_PREFIX));
+        RecordAsync(e, QaMatchType.Regex, QaRecordingParser.ParseInline(e.Message.Body, QaRecordingParser.INLINE_REGEX_PREFIX, e.SelfId));
 
     /// <summary>引用一条消息并发送"记录有人问…"：以被引用的整条消息为回答，录入全字匹配词条。</summary>
     [Command(Expressions = ["^记录有人问[\\s\\S]+"], MatchType = MatchType.Regex, SourceScope = MessageSourceScope.Group, Description = "引用录入有人问")]

@@ -1,4 +1,6 @@
 using System.Text;
+using Shinano.Framework.Commands;
+using Sora.Core.Types;
 using Sora.Entities.Message;
 using Sora.Entities.Segments;
 
@@ -28,12 +30,14 @@ public static class QaRecordingParser
     /// <summary>问题与正则表达式的最大长度（字符）。</summary>
     public const int MAX_QUESTION_LENGTH = 200;
 
-    /// <summary>解析"有人问…你答…"或"RG有人问…你答…"。</summary>
+    /// <summary>解析"有人问…你答…"或"RG有人问…你答…"；若消息以指向当前 Bot 的 <c>@</c> 开头则先剥离。</summary>
     /// <param name="body">录入消息。</param>
     /// <param name="prefix"><see cref="INLINE_PREFIX" /> 或 <see cref="INLINE_REGEX_PREFIX" />。</param>
-    public static QaParseResult ParseInline(MessageBody body, string prefix)
+    /// <param name="selfId">当前 Bot 的账号；为默认值时不剥离前导 <c>@</c>。</param>
+    public static QaParseResult ParseInline(MessageBody body, string prefix, UserId selfId = default)
     {
-        if (body.Count == 0 || body[0] is not TextSegment first) return QaParseResult.Fail(QaParseError.Malformed);
+        MessageBody effective = body.StripLeadingSelfMention(selfId);
+        if (effective.Count == 0 || effective[0] is not TextSegment first) return QaParseResult.Fail(QaParseError.Malformed);
         string head = first.Text.TrimStart();
         if (!head.StartsWith(prefix, StringComparison.Ordinal)) return QaParseResult.Fail(QaParseError.Malformed);
 
@@ -41,7 +45,7 @@ public static class QaRecordingParser
         bool questionHasOther = false;
         bool separated = false;
         List<Segment> answer = [];
-        foreach (Segment segment in (Segment[]) [new TextSegment { Text = head[prefix.Length..] }, .. body.Skip(1)])
+        foreach (Segment segment in (Segment[]) [new TextSegment { Text = head[prefix.Length..] }, .. effective.Skip(1)])
         {
             if (separated)
             {

@@ -1,6 +1,7 @@
 using Shinano.Framework.Commands;
 using Sora.Command.Attributes;
 using Sora.Core.Enums;
+using Sora.Core.Types;
 using Sora.Entities.Events;
 using Sora.Entities.Message;
 using Sora.Entities.Segments;
@@ -40,15 +41,19 @@ public sealed class OnlineCheckCommands
         Description = "复读消息")]
     public async ValueTask EchoAsync(MessageReceivedEvent e)
     {
-        MessageBody body = StripEchoPrefix(e.Message.Body);
+        MessageBody body = StripEchoPrefix(e.Message.Body, e.SelfId);
         if (body.Count > 0) await e.ReplyAsync(body);
     }
 
-    /// <summary>去掉首个文本段开头的 <c>echo</c> 与其后一个空白字符；去掉后为空的文本段一并移除。</summary>
-    public static MessageBody StripEchoPrefix(MessageBody source)
+    /// <summary>剥离可选的前导 <c>@Bot</c>，再去掉首个文本段开头的 <c>echo</c> 与其后一个空白字符；去掉后为空的文本段一并移除。</summary>
+    public static MessageBody StripEchoPrefix(MessageBody source, UserId selfId = default)
     {
-        MessageBody body = [.. source];
-        if (body.Count == 0 || body[0] is not TextSegment first || !first.Text.StartsWith(ECHO_PREFIX, StringComparison.Ordinal))
+        MessageBody body = [.. source.StripLeadingSelfMention(selfId)];
+        if (body.Count == 0
+            || body[0] is not TextSegment first
+            || !first.Text.StartsWith(ECHO_PREFIX, StringComparison.Ordinal)
+            || first.Text.Length <= ECHO_PREFIX.Length
+            || !char.IsWhiteSpace(first.Text[ECHO_PREFIX.Length]))
             return body;
 
         string rest = first.Text[(ECHO_PREFIX.Length + 1)..];
