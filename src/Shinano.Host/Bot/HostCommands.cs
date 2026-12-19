@@ -7,8 +7,10 @@ using Shinano.Infrastructure.Health;
 using Shinano.Infrastructure.Hosting;
 using Shinano.Infrastructure.Logging;
 using Sora.Command.Attributes;
+using Sora.Core.Types;
 using Sora.Entities.Events;
 using Sora.Entities.Message;
+using Sora.Entities.Segments;
 
 namespace Shinano.Host.Bot;
 
@@ -17,6 +19,8 @@ namespace Shinano.Host.Bot;
 public sealed class HostCommands
 {
     private const long   BYTES_PER_MIB          = 1024L * 1024;
+    private const int    MAX_TEST_PAGE_HEIGHT   = 4000;
+    private const int    MAX_TEST_PAGE_BYTES    = 3 * 1024 * 1024;
     private const string BASE64_PREFIX          = "base64://";
     private const string TITLE                  = "健康检查";
     private const string RENDER_TEST_NOTE       = "Markdown 渲染测试";
@@ -82,6 +86,7 @@ public sealed class HostCommands
 
         - [x] 语法高亮（TextMateSharp）
         - [x] LaTeX 数学公式（CSharpMath）
+        - [x] 文档内嵌图形（Mermaid 与 SVG 离网渲染）
         - [ ] 持续迭代更多样例
 
         | 项目 | 状态 | 数值 |
@@ -90,11 +95,42 @@ public sealed class HostCommands
         | 公式容错回退 | 正常 | 100% |
         | 单元格公式 | $$a^2 + b^2 = c^2$$ | 3 |
 
+        ## 文档内嵌图形（Mermaid 与 SVG）
+
+        ```mermaid
+        flowchart LR
+            A["Markdown 文档"] --> B{"含 Mermaid / SVG?"}
+            B -- "否" --> C["纯 Skia 绘制"]
+            B -- "是" --> D["离网浏览器渲染"]
+            D --> E["终末地文档卡片"]
+        ```
+
+        ```svg
+        <svg viewBox="0 0 360 88" width="360" height="88" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="360" height="88" fill="#191919"/>
+          <polygon points="0,0 120,0 104,88 0,88" fill="#FFFA00"/>
+          <text x="20" y="52" font-family="Saira Expanded, Noto Sans SC, sans-serif" font-size="22" font-weight="700" fill="#141414">SVG</text>
+          <text x="136" y="38" font-family="Noto Sans SC, sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">围栏 SVG 矢量渲染</text>
+          <text x="136" y="62" font-family="JetBrains Mono, monospace" font-size="12" fill="#B3B3B3">OFFLINE CHROMIUM PIPELINE</text>
+        </svg>
+        ```
+
+        <svg viewBox="0 0 320 44" width="320" height="44" xmlns="http://www.w3.org/2000/svg">
+          <rect x="1" y="1" width="318" height="42" fill="#F2F2F2" stroke="#191919" stroke-width="2"/>
+          <rect x="1" y="1" width="8" height="42" fill="#FFFA00"/>
+          <text x="22" y="27" font-family="Noto Sans SC, sans-serif" font-size="14" fill="#191919">顶层裸 SVG 块（其余 HTML 仍禁用）</text>
+        </svg>
+
         ---
 
         ### 容错回退
 
-        非法公式 $\invalidmacro{\frac{1}$ 与无字形覆盖的公式 $\text{😀} + 1$ 应回退为纯文本而不影响整卡渲染。
+        非法公式 $\invalidmacro{\frac{1}$ 与无字形覆盖的公式 $\text{😀} + 1$ 应回退为纯文本而不影响整卡渲染；非法 Mermaid 应退回暗色代码块：
+
+        ```mermaid
+        flowchart LR
+            A --> --> B
+        ```
         """;
 
     private static readonly HealthComponent[] ReportedComponents =
@@ -148,8 +184,8 @@ public sealed class HostCommands
     }
 
     /// <summary>
-    /// 渲染测试：渲染内置综合 Markdown 样例或紧随其后的自定义 Markdown，用于验证宿主文档卡片的代码高亮与 LaTeX 公式效果。
-    /// 仅 Super User 可用，群聊与私聊均可。
+    /// 渲染测试：渲染内置综合 Markdown 样例或紧随其后的自定义 Markdown，用于验证宿主文档卡片的代码高亮、LaTeX 公式、
+    /// Mermaid 与 SVG 渲染及分页效果。仅 Super User 可用，群聊与私聊均可。
     /// </summary>
     [Command(
         Expressions   = [@"^渲染测试(?:\s+[\s\S]+)?$", @"^md测试(?:\s+[\s\S]+)?$"],
@@ -159,7 +195,7 @@ public sealed class HostCommands
     public async ValueTask RenderMarkdownTestAsync(MessageReceivedEvent e)
     {
         string markdown = ExtractMarkdownSample(e.Message.Body.GetText());
-        await e.ReplyAsync(ComposeDocument(markdown));
+        await e.ReplyAsync(await ComposeDocumentAsync(e, markdown, CancellationToken.None));
     }
 
     /// <summary>从指令文本中提取自定义 Markdown；为空时返回内置综合样例。</summary>
@@ -174,18 +210,37 @@ public sealed class HostCommands
         return body.Length > 0 ? body : DEFAULT_MARKDOWN_SAMPLE;
     }
 
-    private MessageBody ComposeDocument(string markdown)
+    private async Task<MessageBody> ComposeDocumentAsync(MessageReceivedEvent e, string markdown, CancellationToken cancellationToken)
     {
         try
         {
-            RenderedDocument rendered = _images.RenderDocument(
+            RenderedDocument rendered = await _images.RenderDocumentAsync(
                 new DocumentCard
                 {
-                    Markdown    = markdown,
-                    Note        = RENDER_TEST_NOTE,
-                    FooterRight = RENDER_TEST_FOOTER
-                });
-            return new MessageBody().AddImage(BASE64_PREFIX + Convert.ToBase64String(rendered.Image));
+                    Markdown      = markdown,
+                    Note          = RENDER_TEST_NOTE,
+                    FooterRight   = RENDER_TEST_FOOTER,
+                    MaxPageHeight = MAX_TEST_PAGE_HEIGHT,
+                    MaxPageBytes  = MAX_TEST_PAGE_BYTES
+                },
+                cancellationToken);
+            IReadOnlyList<byte[]> pages = rendered.Pages.Count > 0 ? rendered.Pages : [rendered.Image];
+            if (pages.Count == 1)
+                return new MessageBody().AddImage(BASE64_PREFIX + Convert.ToBase64String(pages[0]));
+
+            UserId senderId = (long)e.SelfId > 0 ? e.SelfId : (UserId)10000L;
+            ForwardedMessageNode[] nodes =
+            [
+                .. pages.Select(page => new ForwardedMessageNode
+                {
+                    UserId     = senderId,
+                    SenderName = RENDER_TEST_NOTE,
+                    Segments   = new MessageBody().AddImage(BASE64_PREFIX + Convert.ToBase64String(page))
+                })
+            ];
+            MessageBody forward = new();
+            forward.Add(SegmentBuilder.Forward(nodes, title: RENDER_TEST_NOTE, summary: $"共 {pages.Count} 页"));
+            return forward;
         }
         catch (Exception exception)
         {

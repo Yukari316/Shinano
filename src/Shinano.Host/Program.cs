@@ -103,19 +103,26 @@ builder.Services.AddSingleton<RestartCoordinator>();
 HostFonts fonts = new(AppContext.BaseDirectory);
 builder.Services.AddSingleton(fonts);
 builder.Services.AddSingleton<IPluginFonts>(fonts);
+builder.Services.AddSingleton(sp => new BrowserService(
+                                  builder.Bind<BrowserOptions>(BrowserOptions.SECTION_NAME),
+                                  paths.DataDirectory,
+                                  sp.GetRequiredService<TimeProvider>(),
+                                  sp.GetRequiredService<ILogger<BrowserService>>()));
+builder.Services.AddSingleton<IDiagramRenderer>(sp => new BrowserDiagramRenderer(
+                                                  sp.GetRequiredService<BrowserService>(),
+                                                  AppContext.BaseDirectory,
+                                                  sp.GetRequiredService<ILogger<BrowserDiagramRenderer>>()));
 builder.Services.AddSingleton(builder.Bind<RenderingOptions>(RenderingOptions.SECTION_NAME));
-builder.Services.AddSingleton<CardRenderer>();
+builder.Services.AddSingleton(sp => new CardRenderer(
+                                  sp.GetRequiredService<IPluginFonts>(),
+                                  sp.GetRequiredService<RenderingOptions>(),
+                                  sp.GetRequiredService<IDiagramRenderer>()));
 builder.Services.AddSingleton(sp => new SuperUserNotifier(
                                   sp.GetRequiredService<BotAccessor>(),
                                   deployment,
                                   sp.GetRequiredService<CardRenderer>(),
                                   TimeProvider.System,
                                   sp.GetRequiredService<ILogger<SuperUserNotifier>>()));
-builder.Services.AddSingleton(sp => new BrowserService(
-                                  builder.Bind<BrowserOptions>(BrowserOptions.SECTION_NAME),
-                                  paths.DataDirectory,
-                                  sp.GetRequiredService<TimeProvider>(),
-                                  sp.GetRequiredService<ILogger<BrowserService>>()));
 builder.Services.AddSingleton(sp => new FfmpegService(
                                   builder.Bind<FfmpegOptions>(FfmpegOptions.SECTION_NAME),
                                   paths.DataDirectory,

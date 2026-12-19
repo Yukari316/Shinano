@@ -12,20 +12,230 @@ using Markdig.Syntax.Inlines;
 namespace Shinano.Host.Rendering;
 
 /// <summary>
+/// 文档卡片中识别出的顶层裸 <c>&lt;svg&gt;...&lt;/svg&gt;</c> 块；其余任意 HTML 仍保持禁用。
+/// </summary>
+internal sealed class RawSvgBlock : LeafBlock
+{
+    public RawSvgBlock(BlockParser? parser) : base(parser) => ProcessInlines = false;
+
+    /// <summary>该 SVG 块闭合标签所在的 0 基行号。</summary>
+    public int EndLineIndex { get; init; }
+}
+
+/// <summary>
 /// 文档卡片专用的 Markdown 解析管线。
 /// 在 CommonMark、GFM（表格、删除线、任务列表）与数学公式扩展的基础上，面向中文及中英混排的 LLM/开发者消息
 /// 采用两层定界符规则：双定界符与无歧义 LaTeX 定界符全面放宽外侧边界，单定界符在支持中文紧贴的同时屏蔽乘号、
-/// 标识符与货币误判。
+/// 标识符与货币误判；同时在禁用任意 HTML 的前提下识别顶层完整闭合的裸 <c>&lt;svg&gt;</c> 块。
 /// </summary>
 internal static class DocumentMarkdownPipeline
 {
-    private static readonly MarkdownPipeline Pipeline = CreatePipeline();
+    private static readonly MarkdownPipeline                             Pipeline         = CreatePipeline();
+    private static readonly AsyncLocal<IReadOnlyDictionary<int, int>?>   CurrentSvgRanges = new();
 
-    /// <summary>解析文档卡片的 Markdown 文本，自动先归一化多行块级 <c>\[...\]</c> 公式。</summary>
+    /// <summary>解析文档卡片的 Markdown 文本，自动先归一化多行块级 <c>\[...\]</c> 公式并识别顶层闭合的裸 SVG 块。</summary>
     public static MarkdownDocument Parse(string markdown)
     {
         string normalized = LatexMathRenderer.NormalizeDelimiters(markdown);
-        return Markdown.Parse(normalized, Pipeline);
+        IReadOnlyDictionary<int, int>? svgRanges = null;
+        if (normalized.Contains("<svg", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+            svgRanges  = FindClosedSvgBlockLines(normalized);
+        }
+
+        IReadOnlyDictionary<int, int>? previous = CurrentSvgRanges.Value;
+        CurrentSvgRanges.Value = svgRanges;
+        try
+        {
+            return Markdown.Parse(normalized, Pipeline);
+        }
+        finally
+        {
+            CurrentSvgRanges.Value = previous;
+        }
+    }
+
+    // 预扫描所有完整闭合的顶层裸 <svg ...>...</svg> 行区间：
+    // 跳过围栏代码块且仅记录确实配对闭合的块，避免未闭合的孤立 <svg> 吞掉后续正常 Markdown。
+    private static IReadOnlyDictionary<int, int>? FindClosedSvgBlockLines(string normalized)
+    {
+        string[] lines = normalized.Split('\n');
+        Dictionary<int, int>? ranges = null;
+        char fenceChar = '\0';
+        int fenceLength = 0;
+
+        for (int lineIndex = 0; lineIndex < lines.Length; lineIndex++)
+        {
+            string line = lines[lineIndex];
+            if (fenceChar == '\0')
+            {
+                if (TryOpenTopLevelFence(line, out char ch, out int len))
+                {
+                    fenceChar   = ch;
+                    fenceLength = len;
+                    continue;
+                }
+            }
+            else
+            {
+                if (IsCloseTopLevelFence(line, fenceChar, fenceLength))
+                {
+                    fenceChar   = '\0';
+                    fenceLength = 0;
+                }
+
+                continue;
+            }
+
+            if (!IsTopLevelSvgStart(line)) continue;
+
+            int endLine = FindMatchingSvgEndLine(lines, lineIndex);
+            if (endLine < 0) continue;
+
+            ranges ??= [];
+            ranges[lineIndex] = endLine;
+            lineIndex         = endLine;
+        }
+
+        return ranges;
+    }
+
+    private static bool TryOpenTopLevelFence(string line, out char fenceChar, out int fenceLength)
+    {
+        fenceChar   = '\0';
+        fenceLength = 0;
+        ReadOnlySpan<char> span = TrimUpToThreeSpaces(line.AsSpan());
+        if (span.Length < 3 || span[0] is not ('`' or '~')) return false;
+
+        char ch = span[0];
+        int count = 0;
+        while (count < span.Length && span[count] == ch) count++;
+        if (count < 3) return false;
+        if (ch == '`' && span[count..].Contains('`')) return false;
+
+        fenceChar   = ch;
+        fenceLength = count;
+        return true;
+    }
+
+    private static bool IsCloseTopLevelFence(string line, char fenceChar, int fenceLength)
+    {
+        ReadOnlySpan<char> span = TrimUpToThreeSpaces(line.AsSpan());
+        int count = 0;
+        while (count < span.Length && span[count] == fenceChar) count++;
+        return count >= fenceLength && span[count..].Trim().IsEmpty;
+    }
+
+    private static bool IsTopLevelSvgStart(string line)
+    {
+        ReadOnlySpan<char> raw = line.AsSpan();
+        int spaces = 0;
+        while (spaces < raw.Length && raw[spaces] == ' ') spaces++;
+        if (spaces > 3 || spaces >= raw.Length || raw[spaces] == '\t') return false;
+
+        ReadOnlySpan<char> rest = raw[spaces..];
+        if (rest.Length < 4 || !rest.StartsWith("<svg", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return rest.Length == 4 || char.IsWhiteSpace(rest[4]) || rest[4] is '>' or '/';
+    }
+
+    private static int FindMatchingSvgEndLine(string[] lines, int startLine)
+    {
+        int depth = 0;
+        bool opened = false;
+        bool inSvgOpenTag = false;
+        char quote = '\0';
+
+        for (int lineIndex = startLine; lineIndex < lines.Length; lineIndex++)
+        {
+            ReadOnlySpan<char> line = lines[lineIndex].AsSpan();
+            int cursor = 0;
+            while (cursor < line.Length)
+            {
+                if (inSvgOpenTag)
+                {
+                    char c = line[cursor];
+                    if (quote != '\0')
+                    {
+                        if (c == quote) quote = '\0';
+                        cursor++;
+                        continue;
+                    }
+
+                    if (c is '"' or '\'')
+                    {
+                        quote = c;
+                        cursor++;
+                        continue;
+                    }
+
+                    if (c == '/' && cursor + 1 < line.Length && line[cursor + 1] == '>')
+                    {
+                        // 自闭合 <svg .../>：打开后立刻关闭。
+                        inSvgOpenTag = false;
+                        opened       = true;
+                        cursor      += 2;
+                        if (depth == 0)
+                            return line[cursor..].Trim().IsEmpty ? lineIndex : -1;
+                        continue;
+                    }
+
+                    if (c == '>')
+                    {
+                        inSvgOpenTag = false;
+                        opened       = true;
+                        depth++;
+                        cursor++;
+                        continue;
+                    }
+
+                    cursor++;
+                    continue;
+                }
+
+                if (line[cursor] != '<')
+                {
+                    cursor++;
+                    continue;
+                }
+
+                ReadOnlySpan<char> slice = line[cursor..];
+                if (slice.Length >= 4
+                    && slice.StartsWith("<svg", StringComparison.OrdinalIgnoreCase)
+                    && (slice.Length == 4 || char.IsWhiteSpace(slice[4]) || slice[4] is '>' or '/'))
+                {
+                    inSvgOpenTag = true;
+                    cursor      += 4;
+                    continue;
+                }
+
+                if (slice.StartsWith("</svg", StringComparison.OrdinalIgnoreCase))
+                {
+                    int closePos = 5;
+                    while (closePos < slice.Length && char.IsWhiteSpace(slice[closePos])) closePos++;
+                    if (closePos < slice.Length && slice[closePos] == '>')
+                    {
+                        depth--;
+                        cursor += closePos + 1;
+                        if (opened && depth <= 0)
+                            return line[cursor..].Trim().IsEmpty ? lineIndex : -1;
+                        continue;
+                    }
+                }
+
+                cursor++;
+            }
+        }
+
+        return -1;
+    }
+
+    private static ReadOnlySpan<char> TrimUpToThreeSpaces(ReadOnlySpan<char> span)
+    {
+        int removed = 0;
+        while (removed < 3 && removed < span.Length && span[removed] == ' ') removed++;
+        return span[removed..];
     }
 
     private static MarkdownPipeline CreatePipeline()
@@ -49,6 +259,8 @@ internal static class DocumentMarkdownPipeline
     {
         public void Setup(MarkdownPipelineBuilder pipeline)
         {
+            pipeline.BlockParsers.Insert(0, new RawSvgBlockParser());
+
             if (pipeline.InlineParsers.FindExact<EmphasisInlineParser>() is { } originalEmphasis)
             {
                 DocumentEmphasisInlineParser emphasis = new(originalEmphasis);
@@ -67,6 +279,39 @@ internal static class DocumentMarkdownPipeline
 
         public void Setup(MarkdownPipeline pipeline, IMarkdownRenderer renderer)
         {
+        }
+    }
+
+    /// <summary>仅识别经预扫描确认完整闭合的顶层裸 <c>&lt;svg&gt;...&lt;/svg&gt;</c> 块。</summary>
+    private sealed class RawSvgBlockParser : BlockParser
+    {
+        public RawSvgBlockParser() => OpeningCharacters = ['<'];
+
+        public override BlockState TryOpen(BlockProcessor processor)
+        {
+            if (processor.IsCodeIndent || processor.CurrentContainer is not MarkdownDocument)
+                return BlockState.None;
+            if (CurrentSvgRanges.Value is not { } ranges || !ranges.TryGetValue(processor.LineIndex, out int endLine))
+                return BlockState.None;
+
+            RawSvgBlock block = new(this)
+            {
+                EndLineIndex = endLine,
+                Column       = processor.Column,
+                Span         = new SourceSpan(processor.Start, processor.Line.End)
+            };
+            processor.NewBlocks.Push(block);
+            return processor.LineIndex >= endLine ? BlockState.Break : BlockState.Continue;
+        }
+
+        public override BlockState TryContinue(BlockProcessor processor, Block block)
+        {
+            RawSvgBlock svg = (RawSvgBlock)block;
+            if (processor.LineIndex < svg.EndLineIndex)
+                return BlockState.Continue;
+            return processor.LineIndex == svg.EndLineIndex
+                ? BlockState.Break
+                : BlockState.BreakDiscard;
         }
     }
 

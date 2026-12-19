@@ -1,4 +1,5 @@
 using System.Globalization;
+using Markdig.Syntax;
 using Shinano.Framework.Plugins;
 using Shinano.Framework.Rendering;
 using SkiaSharp;
@@ -80,18 +81,29 @@ public sealed class CardRenderer : IPluginImages
     private const float  LINE_LEADING      = 1.5f;
     private const double PERCENT_MAX       = 100;
 
-    private readonly IPluginFonts     _fonts;
-    private readonly float            _scale;
-    private readonly int              _width;
+    private readonly IPluginFonts      _fonts;
+    private readonly IDiagramRenderer? _diagramRenderer;
+    private readonly float             _scale;
+    private readonly int               _width;
+
+    /// <summary>创建绘制器（无浏览器图表渲染器时，Mermaid 与 SVG 自动逐块降级）。</summary>
+    /// <param name="fonts">公共字体。</param>
+    /// <param name="options">输出宽度配置。</param>
+    public CardRenderer(IPluginFonts fonts, RenderingOptions options)
+        : this(fonts, options, diagramRenderer: null)
+    {
+    }
 
     /// <summary>创建绘制器。</summary>
     /// <param name="fonts">公共字体。</param>
     /// <param name="options">输出宽度配置。</param>
-    public CardRenderer(IPluginFonts fonts, RenderingOptions options)
+    /// <param name="diagramRenderer">可选的 Mermaid/SVG 批量渲染器；为 null 时仅使用纯 Skia 渲染并逐块降级图表。</param>
+    internal CardRenderer(IPluginFonts fonts, RenderingOptions options, IDiagramRenderer? diagramRenderer)
     {
-        _fonts     = fonts;
-        _width     = Math.Clamp(options.Width, RenderingOptions.MIN_WIDTH, RenderingOptions.MAX_WIDTH);
-        _scale     = _width / CardCanvas.WIDTH;
+        _fonts           = fonts;
+        _diagramRenderer = diagramRenderer;
+        _width           = Math.Clamp(options.Width, RenderingOptions.MIN_WIDTH, RenderingOptions.MAX_WIDTH);
+        _scale           = _width / CardCanvas.WIDTH;
     }
 
     /// <inheritdoc />
@@ -148,10 +160,17 @@ public sealed class CardRenderer : IPluginImages
         });
 
     /// <inheritdoc />
-    public RenderedDocument RenderDocument(DocumentCard card)
+    public async Task<RenderedDocument> RenderDocumentAsync(DocumentCard card, CancellationToken cancellationToken = default)
     {
+        MarkdownDocument document = DocumentMarkdownPipeline.Parse(card.Markdown);
+        DocumentDiagramPlan diagramPlan = DocumentRenderer.CollectDiagrams(document, card);
+        IReadOnlyDictionary<string, DiagramRenderResult> diagramResults =
+            diagramPlan.Items.Count > 0 && _diagramRenderer is not null
+                ? await _diagramRenderer.RenderBatchAsync(diagramPlan.Items, _scale, cancellationToken)
+                : new Dictionary<string, DiagramRenderResult>(StringComparer.Ordinal);
+
         List<byte[]> attachments = [];
-        DocumentRenderer renderer = new(card, attachments, _scale);
+        using DocumentRenderer renderer = new(card, document, diagramPlan, diagramResults, attachments, _scale);
         (SKPicture content, float contentHeight) = renderer.RecordContent(_fonts);
         using (content)
         {
@@ -159,7 +178,7 @@ public sealed class CardRenderer : IPluginImages
             int maxPageHeight = card.MaxPageHeight is > 0 ? card.MaxPageHeight.Value : int.MaxValue;
             int maxPageBytes = card.MaxPageBytes is > 0 ? card.MaxPageBytes.Value : int.MaxValue;
 
-            // 先评估单页高度；未超高度上限时直接渲染整图，且仅当体积也达标时直接返回单片。
+            // 先评估单页高度；未超高度上限时直接渲染整图，且仅当体积也达标时直接返回单片（图文一体不拆页）。
             float estimatedSinglePixels = (contentHeight + DOCUMENT_CHROME_HEIGHT) * _scale;
             byte[]? singleImage = null;
             if (!paginate || estimatedSinglePixels <= maxPageHeight)
@@ -176,27 +195,32 @@ public sealed class CardRenderer : IPluginImages
                 }
             }
 
-            // 超出单页高度或字节上限：按正文行间空白带切为多页，每页独立绘制完整终末地边框与页码页脚。
-            float maxContentLogical = card.MaxPageHeight is > 0
-                ? Math.Max(MIN_PAGE_CONTENT_LOGICAL, card.MaxPageHeight.Value / _scale - DOCUMENT_CHROME_HEIGHT)
-                : Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / 2f);
-            float targetContentLogical = Math.Max(MIN_PAGE_CONTENT_LOGICAL, maxContentLogical * TARGET_HEIGHT_FILL_RATIO);
-            if (singleImage is not null && singleImage.Length > maxPageBytes)
+            // 需要分页且为内嵌图模式：若顶层存在内嵌图片或图表，按图片位置截断 Markdown 并将对应图片按序独立发出。
+            if (card.ImageMode == DocumentImageMode.Inline)
             {
-                int estimatedPages = Math.Max(2, (int)Math.Ceiling(singleImage.Length / (maxPageBytes * TARGET_BYTES_FILL_RATIO)));
-                targetContentLogical = Math.Min(targetContentLogical, Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / estimatedPages));
+                IReadOnlyList<DocumentFlowSegment> flowSegments = renderer.SplitByInlineImages();
+                if (flowSegments.Any(segment => segment is StandaloneImageFlowSegment))
+                {
+                    IReadOnlyList<byte[]> splitPages = RenderImageSplitPages(renderer, flowSegments, card, maxPageHeight, maxPageBytes);
+                    if (splitPages.Count > 0)
+                    {
+                        return new RenderedDocument
+                        {
+                            Image       = splitPages[0],
+                            Pages       = splitPages,
+                            Attachments = attachments
+                        };
+                    }
+                }
             }
 
-            IReadOnlyList<(float Top, float Bottom)> ranges = ComputeDocumentPageRanges(content, contentHeight, maxContentLogical, targetContentLogical);
+            // 纯文字/代码块/公式超限或 Separate 模式：按正文行间空白带切为多页，每页独立绘制完整终末地边框与页码页脚。
+            IReadOnlyList<(float Top, float Bottom)> ranges = PlanPictureSlices(content, contentHeight, card, maxPageHeight, maxPageBytes, singleImage);
             List<byte[]> pages = new(ranges.Count);
             for (int i = 0; i < ranges.Count; i++)
             {
                 (float sliceTop, float sliceBottom) = ranges[i];
-                // 保持页码标记纯 ASCII，使页脚延续终末地英文字体小字样式。
-                string pageTag = $"[P{i + 1}/{ranges.Count}]";
-                string pageFooterRight = string.IsNullOrWhiteSpace(card.FooterRight)
-                    ? pageTag
-                    : $"{card.FooterRight} {pageTag}";
+                string pageFooterRight = FormatPageFooterRight(card.FooterRight, i + 1, ranges.Count);
                 byte[] pageBytes = Render(
                     canvas => DocumentRenderer.DrawPage(canvas, content, sliceTop, sliceBottom, card.Note, pageFooterRight),
                     card.MaxPageBytes);
@@ -210,6 +234,154 @@ public sealed class CardRenderer : IPluginImages
                 Attachments = attachments
             };
         }
+    }
+
+    private IReadOnlyList<byte[]> RenderImageSplitPages(
+        DocumentRenderer                   renderer,
+        IReadOnlyList<DocumentFlowSegment> flowSegments,
+        DocumentCard                       card,
+        int                                maxPageHeight,
+        int                                maxPageBytes)
+    {
+        List<SKPicture> ownedPictures = [];
+        List<object> plannedEntries = [];
+        int totalCardPages = 0;
+
+        try
+        {
+            foreach (DocumentFlowSegment segment in flowSegments)
+            {
+                switch (segment)
+                {
+                    case StandaloneImageFlowSegment standalone:
+                        plannedEntries.Add(new PlannedStandaloneImage
+                        {
+                            Bytes = FitStandaloneImageBytes(standalone.Bytes, card.MaxPageBytes)
+                        });
+                        break;
+                    case MarkdownFlowSegment markdownSegment:
+                    {
+                        (SKPicture picture, float height) = renderer.RecordFlowItems(_fonts, markdownSegment.Items);
+                        ownedPictures.Add(picture);
+                        if (height <= 0.5f) break;
+
+                        IReadOnlyList<(float Top, float Bottom)> slices = PlanPictureSlices(picture, height, card, maxPageHeight, maxPageBytes, preRenderedSingle: null);
+                        foreach ((float top, float bottom) in slices)
+                        {
+                            plannedEntries.Add(new PlannedCardSlice
+                            {
+                                Picture     = picture,
+                                SliceTop    = top,
+                                SliceBottom = bottom
+                            });
+                            totalCardPages++;
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            List<byte[]> pages = new(plannedEntries.Count);
+            int cardPageIndex = 0;
+            foreach (object entry in plannedEntries)
+            {
+                switch (entry)
+                {
+                    case PlannedStandaloneImage standalone:
+                        pages.Add(standalone.Bytes);
+                        break;
+                    case PlannedCardSlice slice:
+                    {
+                        cardPageIndex++;
+                        string? footerRight = totalCardPages > 1
+                            ? FormatPageFooterRight(card.FooterRight, cardPageIndex, totalCardPages)
+                            : card.FooterRight;
+                        byte[] cardBytes = Render(
+                            canvas => DocumentRenderer.DrawPage(canvas, slice.Picture, slice.SliceTop, slice.SliceBottom, card.Note, footerRight),
+                            card.MaxPageBytes);
+                        pages.Add(cardBytes);
+                        break;
+                    }
+                }
+            }
+
+            return pages;
+        }
+        finally
+        {
+            foreach (SKPicture picture in ownedPictures) picture.Dispose();
+        }
+    }
+
+    private IReadOnlyList<(float Top, float Bottom)> PlanPictureSlices(
+        SKPicture    content,
+        float        contentHeight,
+        DocumentCard card,
+        int          maxPageHeight,
+        int          maxPageBytes,
+        byte[]?      preRenderedSingle)
+    {
+        float estimatedSinglePixels = (contentHeight + DOCUMENT_CHROME_HEIGHT) * _scale;
+        byte[]? singleImage = preRenderedSingle;
+        if (estimatedSinglePixels <= maxPageHeight)
+        {
+            singleImage ??= Render(canvas => DocumentRenderer.DrawPage(canvas, content, 0, contentHeight, card.Note, card.FooterRight));
+            if (singleImage.Length <= maxPageBytes)
+                return [(0f, contentHeight)];
+        }
+
+        float maxContentLogical = card.MaxPageHeight is > 0
+            ? Math.Max(MIN_PAGE_CONTENT_LOGICAL, card.MaxPageHeight.Value / _scale - DOCUMENT_CHROME_HEIGHT)
+            : Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / 2f);
+        float targetContentLogical = Math.Max(MIN_PAGE_CONTENT_LOGICAL, maxContentLogical * TARGET_HEIGHT_FILL_RATIO);
+        if (singleImage is not null && singleImage.Length > maxPageBytes)
+        {
+            int estimatedPages = Math.Max(2, (int)Math.Ceiling(singleImage.Length / (maxPageBytes * TARGET_BYTES_FILL_RATIO)));
+            targetContentLogical = Math.Min(targetContentLogical, Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / estimatedPages));
+        }
+
+        return ComputeDocumentPageRanges(content, contentHeight, maxContentLogical, targetContentLogical);
+    }
+
+    private static string FormatPageFooterRight(string? baseFooterRight, int pageIndex, int totalPages)
+    {
+        // 保持页码标记纯 ASCII，使页脚延续终末地英文字体小字样式。
+        string pageTag = string.Create(CultureInfo.InvariantCulture, $"[P{pageIndex}/{totalPages}]");
+        return string.IsNullOrWhiteSpace(baseFooterRight)
+            ? pageTag
+            : $"{baseFooterRight} {pageTag}";
+    }
+
+    private static byte[] FitStandaloneImageBytes(byte[] bytes, int? maxPageBytes)
+    {
+        if (maxPageBytes is not > 0 || bytes.Length <= maxPageBytes.Value)
+            return bytes;
+
+        using SKData data = SKData.CreateCopy(bytes);
+        using SKImage? image = SKImage.FromEncodedData(data);
+        if (image is null) return bytes;
+
+        using SKData? highJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_HIGH_QUALITY);
+        byte[] highBytes = highJpeg?.ToArray() ?? [];
+        if (highBytes.Length > 0 && highBytes.Length <= maxPageBytes.Value)
+            return highBytes;
+
+        using SKData? medJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_MEDIUM_QUALITY);
+        byte[] medBytes = medJpeg?.ToArray() ?? [];
+        return medBytes.Length > 0 ? medBytes : (highBytes.Length > 0 ? highBytes : bytes);
+    }
+
+    private sealed class PlannedCardSlice
+    {
+        public required SKPicture Picture     { get; init; }
+        public required float     SliceTop    { get; init; }
+        public required float     SliceBottom { get; init; }
+    }
+
+    private sealed class PlannedStandaloneImage
+    {
+        public required byte[] Bytes { get; init; }
     }
 
     /// <inheritdoc />

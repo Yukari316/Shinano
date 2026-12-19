@@ -10,10 +10,11 @@ using Shinano.Framework.Plugins;
 namespace Shinano.Host.Tools;
 
 /// <summary>
-/// 宿主浏览器服务：解析并下载 Chrome for Testing 到部署数据目录，按插件启动使用其持久用户目录的无头浏览器。
-/// 同一插件的会话串行；不同插件可以同时各有一个浏览器进程。线程安全。
+/// 宿主浏览器服务：解析并下载 Chrome for Testing 到部署数据目录，按插件启动使用其持久用户目录的无头浏览器；
+/// 另为宿主内部文档图表渲染提供轻量保活通道（独立临时目录、不做反爬探测、空闲自动关闭）。
+/// 同一插件的会话串行；不同插件与宿主内部渲染通道互不阻塞。线程安全。
 /// </summary>
-public sealed class BrowserService
+public sealed class BrowserService : IAsyncDisposable
 {
     /// <summary>浏览器数据所在目录名，位于部署数据目录下。</summary>
     public const string DIRECTORY_NAME = "browser";
@@ -25,7 +26,9 @@ public sealed class BrowserService
     private const string STABLE_CHANNEL     = "Stable";
     private const int    LAUNCH_TIMEOUT_MS  = 60_000;
 
-    private static readonly TimeSpan ResolveInterval = TimeSpan.FromDays(1);
+    private static readonly TimeSpan ResolveInterval        = TimeSpan.FromDays(1);
+    private static readonly TimeSpan DefaultRenderIdleDelay = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan CloseTimeout           = TimeSpan.FromSeconds(10);
 
     private static readonly string[] BaseArguments =
     [
@@ -34,31 +37,57 @@ public sealed class BrowserService
         "--window-size=1920,1080"
     ];
 
-    private readonly BrowserOptions                            _options;
-    private readonly string                                    _dataDirectory;
-    private readonly string                                    _root;
-    private readonly HttpClient                                _http;
-    private readonly TimeProvider                              _time;
-    private readonly ILogger<BrowserService>                   _logger;
-    private readonly SemaphoreSlim                             _install = new(1, 1);
+    private static readonly string[] RenderArguments =
+    [
+        "--lang=zh-CN",
+        "--window-size=1600,1200",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--font-render-hinting=none"
+    ];
+
+    private readonly BrowserOptions                              _options;
+    private readonly string                                      _dataDirectory;
+    private readonly string                                      _root;
+    private readonly HttpClient                                  _http;
+    private readonly TimeProvider                                _time;
+    private readonly TimeSpan                                    _renderIdleDelay;
+    private readonly ILogger<BrowserService>                     _logger;
+    private readonly SemaphoreSlim                               _install = new(1, 1);
+    private readonly SemaphoreSlim                               _renderGate = new(1, 1);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _sessions = new();
-    private          string?                                   _executable;
-    private          DateTimeOffset                            _resolvedAt;
+    private          string?                                     _executable;
+    private          DateTimeOffset                              _resolvedAt;
+    private          IBrowser?                                   _renderBrowser;
+    private          string?                                     _renderProfileDirectory;
+    private          CancellationTokenSource?                    _renderIdleCts;
+    private          long                                        _renderIdleGeneration;
+    private          int                                         _disposed;
 
     /// <summary>创建服务；不访问网络，第一次打开会话时才解析与下载浏览器。</summary>
     /// <param name="options">浏览器配置。</param>
     /// <param name="dataDirectory">部署数据目录。</param>
     /// <param name="time">时间来源。</param>
     /// <param name="logger">日志。</param>
-    public BrowserService(BrowserOptions options, string dataDirectory, TimeProvider time, ILogger<BrowserService> logger)
+    /// <param name="renderIdleDelay">宿主内部渲染浏览器的空闲保活时长；未指定时默认 2 分钟。</param>
+    public BrowserService(
+        BrowserOptions          options,
+        string                  dataDirectory,
+        TimeProvider            time,
+        ILogger<BrowserService> logger,
+        TimeSpan?               renderIdleDelay = null)
     {
-        _options = options;
-        _dataDirectory = dataDirectory;
-        _root    = Path.Combine(dataDirectory, DIRECTORY_NAME);
-        _http    = new HttpClient();
-        _time    = time;
-        _logger  = logger;
+        _options         = options;
+        _dataDirectory   = dataDirectory;
+        _root            = Path.Combine(dataDirectory, DIRECTORY_NAME);
+        _http            = new HttpClient();
+        _time            = time;
+        _renderIdleDelay = renderIdleDelay is { Ticks: > 0 } delay ? delay : DefaultRenderIdleDelay;
+        _logger          = logger;
     }
+
+    /// <summary>当前宿主内部渲染浏览器是否处于连接状态（供测试与诊断观测）。</summary>
+    internal bool IsRenderBrowserAlive => _renderBrowser is { IsClosed: false, IsConnected: true };
 
     /// <summary>插件的持久用户目录。</summary>
     public string ProfileDirectory(string pluginId) => Path.Combine(_root, PROFILES_DIRECTORY, pluginId);
@@ -114,6 +143,221 @@ public sealed class BrowserService
         }
     }
 
+    /// <summary>
+    /// 在宿主专用的轻量渲染浏览器中创建临时页面执行回调，回调结束后立即关闭该页面；
+    /// 底层浏览器进程在空闲指定时长后自动关闭回收，无需建立插件持久用户目录或反爬伪装。
+    /// </summary>
+    internal async Task<T> RunRenderPageAsync<T>(Func<IPage, Task<T>> action, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _renderGate.WaitAsync(cancellationToken);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            CancelRenderIdleTimerLocked();
+
+            IPage page = await OpenRenderPageLockedAsync(cancellationToken);
+            try
+            {
+                return await action(page);
+            }
+            finally
+            {
+                await ClosePageQuietlyAsync(page);
+            }
+        }
+        finally
+        {
+            if (Volatile.Read(ref _disposed) == 0 && _renderBrowser is { IsClosed: false, IsConnected: true })
+                ScheduleRenderIdleShutdownLocked();
+            _renderGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        await _renderGate.WaitAsync();
+        try
+        {
+            CancelRenderIdleTimerLocked();
+            await CloseRenderBrowserLockedAsync();
+        }
+        finally
+        {
+            _renderGate.Release();
+        }
+
+        _renderGate.Dispose();
+        _install.Dispose();
+        _http.Dispose();
+    }
+
+    private async Task<IPage> OpenRenderPageLockedAsync(CancellationToken cancellationToken)
+    {
+        if (_renderBrowser is { IsClosed: false, IsConnected: true })
+        {
+            try
+            {
+                return await _renderBrowser.NewPageAsync();
+            }
+            catch (Exception exception)
+            {
+                _logger.LogWarning(exception, "复用宿主文档渲染浏览器创建页面失败，尝试重启渲染浏览器");
+                await CloseRenderBrowserLockedAsync();
+            }
+        }
+        else if (_renderBrowser is not null)
+        {
+            await CloseRenderBrowserLockedAsync();
+        }
+
+        string executable = await ExecutableAsync(cancellationToken);
+        string tempProfile = Directory.CreateTempSubdirectory("shinano-doc-render-").FullName;
+        try
+        {
+            IBrowser browser = await Puppeteer.LaunchAsync(RenderLaunchOptions(executable, tempProfile));
+            _renderBrowser          = browser;
+            _renderProfileDirectory = tempProfile;
+            _logger.LogInformation("已启动宿主文档渲染浏览器：{Executable}", executable);
+            return await browser.NewPageAsync();
+        }
+        catch (Exception exception)
+        {
+            DeleteDirectoryQuietly(tempProfile);
+            _logger.LogWarning(exception, "启动宿主文档渲染浏览器失败：{Executable}", executable);
+            throw new InvalidOperationException($"文档渲染浏览器启动失败：{exception.Message}", exception);
+        }
+    }
+
+    private void CancelRenderIdleTimerLocked()
+    {
+        _renderIdleGeneration++;
+        if (_renderIdleCts is null) return;
+        _renderIdleCts.Cancel();
+        _renderIdleCts.Dispose();
+        _renderIdleCts = null;
+    }
+
+    private void ScheduleRenderIdleShutdownLocked()
+    {
+        CancelRenderIdleTimerLocked();
+        CancellationTokenSource cts = new();
+        _renderIdleCts = cts;
+        long generation = _renderIdleGeneration;
+        _ = IdleShutdownAsync(generation, cts.Token);
+    }
+
+    private async Task IdleShutdownAsync(long generation, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(_renderIdleDelay, _time, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            await _renderGate.WaitAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _renderIdleGeneration != generation) return;
+            if (_renderBrowser is null) return;
+            await CloseRenderBrowserLockedAsync();
+            _logger.LogInformation("宿主文档渲染浏览器空闲超过 {Seconds:0} 秒，已自动关闭", _renderIdleDelay.TotalSeconds);
+        }
+        finally
+        {
+            try
+            {
+                _renderGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 服务已销毁时忽略。
+            }
+        }
+    }
+
+    private async Task CloseRenderBrowserLockedAsync()
+    {
+        IBrowser? browser = _renderBrowser;
+        string? profile = _renderProfileDirectory;
+        _renderBrowser          = null;
+        _renderProfileDirectory = null;
+
+        if (browser is not null)
+        {
+            try
+            {
+                await browser.CloseAsync().WaitAsync(CloseTimeout);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogWarning(exception, "关闭宿主文档渲染浏览器失败，结束其进程");
+                try
+                {
+                    browser.Process?.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // 进程已退出时忽略。
+                }
+            }
+            finally
+            {
+                try
+                {
+                    await browser.DisposeAsync();
+                }
+                catch
+                {
+                    // 忽略释放阶段的关闭异常。
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(profile))
+            DeleteDirectoryQuietly(profile);
+    }
+
+    private async Task ClosePageQuietlyAsync(IPage page)
+    {
+        try
+        {
+            if (!page.IsClosed)
+                await page.CloseAsync().WaitAsync(CloseTimeout);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogDebug(exception, "关闭文档渲染临时页面失败");
+        }
+    }
+
+    private void DeleteDirectoryQuietly(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogDebug(exception, "清理文档渲染临时目录失败：{Directory}", directory);
+        }
+    }
+
     // 必须给 IgnoredDefaultArgs 非空数组：赋空数组会丢掉全部默认参数（含无头与用户目录），只有非空数组才是逐项剔除。
     private static LaunchOptions LaunchOptions(string executable, string profile) =>
         new()
@@ -123,6 +367,18 @@ public sealed class BrowserService
             UserDataDir        = profile,
             IgnoredDefaultArgs = ["--enable-automation"],
             Args               = OperatingSystem.IsLinux() ? [.. BaseArguments, "--no-sandbox"] : BaseArguments,
+            DefaultViewport    = null,
+            Timeout            = LAUNCH_TIMEOUT_MS
+        };
+
+    private static LaunchOptions RenderLaunchOptions(string executable, string tempProfile) =>
+        new()
+        {
+            ExecutablePath     = executable,
+            HeadlessMode       = HeadlessMode.True,
+            UserDataDir        = tempProfile,
+            IgnoredDefaultArgs = ["--enable-automation"],
+            Args               = OperatingSystem.IsLinux() ? [.. RenderArguments, "--no-sandbox"] : RenderArguments,
             DefaultViewport    = null,
             Timeout            = LAUNCH_TIMEOUT_MS
         };

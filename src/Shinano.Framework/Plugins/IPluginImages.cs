@@ -31,8 +31,8 @@ public interface IPluginImages
     /// <returns>PNG 字节。</returns>
     byte[] RenderStatus(StatusCard card);
 
-    /// <summary>把 Markdown 渲染为文档图；单独发送的图片随结果返回。</summary>
-    RenderedDocument RenderDocument(DocumentCard card);
+    /// <summary>把 Markdown 渲染为文档卡片（支持 Mermaid 与 SVG 内嵌图形及可选分页）；单独发送的图片随结果返回。</summary>
+    Task<RenderedDocument> RenderDocumentAsync(DocumentCard card, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// 框架卡片：宿主绘制外框，面板内容由 <see cref="FramedCard.DrawContent" /> 绘制；内容颜色使用
