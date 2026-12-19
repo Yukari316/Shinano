@@ -1,3 +1,5 @@
+using System.Reflection;
+using Shinano.Framework.Commands;
 using Shinano.Plugin.Cheru;
 using Shinano.Plugin.Entertainment;
 using Sora.Core.Enums;
@@ -80,6 +82,18 @@ public sealed class EntertainmentAndCheruTests
     [InlineData(MemberRole.Member, MemberRole.Member, false)]
     public void Mute_FollowsGroupRoleRules(MemberRole bot, MemberRole target, bool expected) =>
         Assert.Equal(expected, MutePermission.CanMute(bot, target));
+
+    [Fact]
+    public void Eat_RateLimitsPerSessionToOncePerMinuteSilently()
+    {
+        MethodInfo method = Assert.IsAssignableFrom<MethodInfo>(typeof(EntertainmentCommands).GetMethod(nameof(EntertainmentCommands.Eat)));
+        RateLimitAttribute rateLimit = Assert.Single(method.GetCustomAttributes<RateLimitAttribute>(inherit: false));
+
+        Assert.Equal(1, rateLimit.Count);
+        Assert.Equal(TimeSpan.FromMinutes(1), rateLimit.Window);
+        Assert.Equal(RateLimitScope.Session, rateLimit.Scope);
+        Assert.Equal(string.Empty, rateLimit.Reply);
+    }
 
     [Fact]
     public void Cheru_EncodesEveryNonWhitespaceRun()

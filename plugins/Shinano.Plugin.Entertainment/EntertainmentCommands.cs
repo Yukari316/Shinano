@@ -20,6 +20,8 @@ public sealed class EntertainmentCommands
     private const int    DICE_MAX_EXCLUSIVE = 7;
     private const int    PERCENT            = 100;
     private const int    SECONDS_PER_MINUTE = 60;
+    private const int    EAT_LIMIT          = 1;
+    private const int    EAT_WINDOW_SECONDS = 60;
     private const string TAKE_ALL           = "我全都要";
     private const string MUTE_FAILED        = "我没有权限让你睡觉";
 
@@ -48,13 +50,13 @@ public sealed class EntertainmentCommands
         await e.ReplyAsync(reply);
     }
 
-    /// <summary>吃什么</summary>
+    /// <summary>吃什么：按会话每分钟最多触发一次，避免与群内其他同类机器人互相触发。</summary>
     [Command(
         Expressions = [".*吃什么.*"],
         MatchType = MatchType.Regex,
         SourceScope = MessageSourceScope.Group | MessageSourceScope.Friend,
         Description = "是啊，吃什么")]
-    [RateLimit(1, 30)]
+    [RateLimit(EAT_LIMIT, EAT_WINDOW_SECONDS)]
     public async ValueTask Eat(MessageReceivedEvent e)
     {
         await e.ReplyAsync("是啊，吃什么");
