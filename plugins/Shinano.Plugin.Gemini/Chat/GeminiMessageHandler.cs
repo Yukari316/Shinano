@@ -630,16 +630,16 @@ public sealed class GeminiMessageHandler
 
         StringBuilder guidance = new();
         guidance.AppendLine("[运行环境能力指引]");
-        guidance.AppendLine("- 普通闲聊、问答或单步文字解释请直接用自然语言回答，无需启动沙箱。");
+        guidance.AppendLine("- 普通闲聊、问答或单步文字解释请直接用自然语言回答，无需启动沙箱；回复的 Markdown 文档卡片原生支持 ```mermaid 图表与 ```svg（或顶层 <svg>）矢量图，配图/流程图/架构图直接写在 Markdown 中即可，无需为此进入沙箱。");
 
         if (hasSandbox)
         {
-            guidance.AppendLine("- 需要编写代码、处理文件、绘制 SVG/HTML 并转成图片/GIF、转码音视频、或在一次执行中编排多个工具（PTC）时，请调用 gemini_sandbox_exec（tier 可选 ts/py/bash，工作目录 /work，入站附件位于 /inbox）。");
+            guidance.AppendLine("- 需要编写代码、处理文件、导出独立图片或 GIF 动图、转码音视频、或在一次执行中编排多个工具（PTC）时，请调用 gemini_sandbox_exec（tier 可选 ts/py/bash，工作目录 /work，入站附件位于 /inbox）。");
             guidance.AppendLine("- 沙箱内通过 await ptc.<工具名>(args)（TS/JS）、await <工具名>(**kwargs)（Python）或命令名（Bash）可直接调用全部已启用工具，以及三个内置受控外部工具：render_svg_or_html（离网无头浏览器渲染 SVG/HTML 单帧或多帧序列）、media_transcode（ffmpeg 转码/剪辑/合成高质量 GIF）、media_probe（ffprobe 媒体元数据）。需要精确签名时可调用 gemini_sandbox_files(action=\"stubs\")。");
         }
 
         if (hasOutbound)
-            guidance.AppendLine("- 需要发送纯文本、终末地长文卡片、图片/GIF 动图、语音条或文件时，请调用 gemini_send_message（可组合多项；发完最终内容后如无补充文字可直接输出空内容结束本轮）。");
+            guidance.AppendLine("- 需要发送纯文本、终末地长文卡片（支持内嵌 ```mermaid 与 ```svg）、图片/GIF 动图、语音条或文件时，请调用 gemini_send_message（可组合多项；发完最终内容后如无补充文字可直接输出空内容结束本轮）。");
 
         if (hasMediaFetch)
             guidance.AppendLine("- 聊天记录中只包含媒体轻量占位（如 media:123），需要查看/聆听历史语音、视频、原图或群文件时，请按需调用 gemini_fetch_chat_media、gemini_list_group_files 与 gemini_fetch_group_file。");
@@ -662,6 +662,7 @@ public sealed class GeminiMessageHandler
         if (config.EnableGoogleSearch && response.Sources.Count > 0)
             return false;
         if (response.AnswerText.Contains("```", StringComparison.Ordinal)
+            || response.AnswerText.Contains("<svg", StringComparison.OrdinalIgnoreCase)
             || response.AnswerText.Contains("\n# ", StringComparison.Ordinal)
             || response.AnswerText.StartsWith("# ", StringComparison.Ordinal))
         {
@@ -811,7 +812,7 @@ public sealed class GeminiMessageHandler
         IReadOnlyList<byte[]>? pages = null;
         try
         {
-            RenderedDocument rendered = _images.RenderDocument(
+            RenderedDocument rendered = await _images.RenderDocumentAsync(
                 new DocumentCard
                 {
                     Markdown      = markdown,

@@ -235,14 +235,15 @@ public sealed class GeminiOutboundSender
         string title = ReadString(item, "title");
         string note = ReadString(item, "note");
         string finalMarkdown = title.Length > 0 ? $"# {title}\n\n{markdown}" : markdown;
-        RenderedDocument rendered = _images.RenderDocument(
+        RenderedDocument rendered = await _images.RenderDocumentAsync(
             new DocumentCard
             {
                 Markdown      = finalMarkdown,
                 Note          = note.Length > 0 ? note : "Gemini",
                 MaxPageHeight = GeminiReplyFormatter.MAX_SINGLE_IMAGE_HEIGHT,
                 MaxPageBytes  = GeminiReplyFormatter.MAX_SINGLE_IMAGE_BYTES
-            });
+            },
+            ct);
 
         IReadOnlyList<byte[]> pages = rendered.Pages.Count > 0 ? rendered.Pages : [rendered.Image];
         if (pages.Count == 1)
@@ -470,7 +471,7 @@ public sealed class GeminiOutboundSender
                                 ["enum"]        = new JsonArray("text", "markdown_card", "image", "audio", "file")
                             },
                             ["text"]      = new JsonObject { ["type"] = "string", ["description"] = "type=text 时的纯文本内容。" },
-                            ["markdown"]  = new JsonObject { ["type"] = "string", ["description"] = "type=markdown_card 时的 Markdown 正文。" },
+                            ["markdown"]  = new JsonObject { ["type"] = "string", ["description"] = "type=markdown_card 时的 Markdown 正文（原生支持 ```mermaid 与 ```svg 内嵌图形）。" },
                             ["title"]     = new JsonObject { ["type"] = "string", ["description"] = "type=markdown_card 时的可选标题。" },
                             ["note"]      = new JsonObject { ["type"] = "string", ["description"] = "type=markdown_card 时的可选底部注释。" },
                             ["path"]      = new JsonObject { ["type"] = "string", ["description"] = "type=image/audio/file 时的沙箱 VFS 文件路径（例如 /work/out.gif）。" },

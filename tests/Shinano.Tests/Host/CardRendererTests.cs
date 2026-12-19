@@ -96,16 +96,16 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_SeparateModeReturnsEachImageOnceInOrder()
+    public async Task RenderDocument_SeparateModeReturnsEachImageOnceInOrder()
     {
         byte[] first = Png(20, 10);
         byte[] second = Png(10, 20);
-        RenderedDocument rendered = TestRendering.Images.RenderDocument(new DocumentCard
+        RenderedDocument rendered = await TestRendering.Images.RenderDocumentAsync(new DocumentCard
         {
             Markdown  = "![甲](a) 与 ![乙](b)，再看 ![甲](a) 和 ![坏图](broken) ![缺失](missing)",
             Images    = new Dictionary<string, byte[]> { ["a"] = first, ["b"] = second, ["broken"] = [1, 2, 3] },
             ImageMode = DocumentImageMode.Separate
-        });
+        }, TestContext.Current.CancellationToken);
 
         Assert.Equal([first, second], rendered.Attachments);
         using SKBitmap image = Decode(rendered.Image);
@@ -113,7 +113,7 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_InlineModeDrawsImagesIntoDocument()
+    public async Task RenderDocument_InlineModeDrawsImagesIntoDocument()
     {
         string markdown = "正文\n\n![图](a)\n\n结尾";
         DocumentCard withImage = new()
@@ -122,8 +122,8 @@ public sealed class CardRendererTests
             Images   = new Dictionary<string, byte[]> { ["a"] = Png(400, 400) }
         };
 
-        RenderedDocument rendered = TestRendering.Images.RenderDocument(withImage);
-        RenderedDocument withoutImage = TestRendering.Images.RenderDocument(new DocumentCard { Markdown = markdown });
+        RenderedDocument rendered = await TestRendering.Images.RenderDocumentAsync(withImage, TestContext.Current.CancellationToken);
+        RenderedDocument withoutImage = await TestRendering.Images.RenderDocumentAsync(new DocumentCard { Markdown = markdown }, TestContext.Current.CancellationToken);
 
         Assert.Empty(rendered.Attachments);
         using SKBitmap large = Decode(rendered.Image);
@@ -132,7 +132,7 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_HighlightsDarkEndfieldCodeBlockWithMultipleColors()
+    public async Task RenderDocument_HighlightsDarkEndfieldCodeBlockWithMultipleColors()
     {
         IReadOnlyList<IReadOnlyList<CodeToken>> tokens = CodeHighlighter.Highlight(
             "public sealed class Demo\n{\n    // 注释\n    public string Value = \"hello\";\n}\n",
@@ -141,7 +141,7 @@ public sealed class CardRendererTests
         HashSet<SKColor> distinctColors = [.. tokens.SelectMany(line => line).Select(token => token.Color)];
         Assert.True(distinctColors.Count >= 3);
 
-        RenderedDocument rendered = TestRendering.Images.RenderDocument(new DocumentCard
+        RenderedDocument rendered = await TestRendering.Images.RenderDocumentAsync(new DocumentCard
         {
             Markdown = """
                 ```csharp
@@ -154,7 +154,7 @@ public sealed class CardRendererTests
                 """,
             Note        = "gemini-4-hydrogen · medium",
             FooterRight = "[1/2]"
-        });
+        }, TestContext.Current.CancellationToken);
 
         using SKBitmap bitmap = Decode(rendered.Image);
         Assert.Equal(TestRendering.WIDTH, bitmap.Width);
@@ -178,7 +178,7 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_RendersLatexFormulasAndFallsBackOnInvalidLatex()
+    public async Task RenderDocument_RendersLatexFormulasAndFallsBackOnInvalidLatex()
     {
         string normalized = LatexMathRenderer.NormalizeDelimiters(
             "代码块跳过\n\n```\n\\[\nskip\n\\]\n```\n\n\\[\n\\frac{1}{2}\n\\]\n\n> \\[\n> x^2\n> \\]");
@@ -193,10 +193,10 @@ public sealed class CardRendererTests
         using RenderedMathFormula? invalid = LatexMathRenderer.TryRender(@"\notarealmacro{\frac{1}", 18, CardPalette.Ink, displayStyle: false);
         Assert.Null(invalid);
 
-        RenderedDocument rendered = TestRendering.Images.RenderDocument(new DocumentCard
+        RenderedDocument rendered = await TestRendering.Images.RenderDocumentAsync(new DocumentCard
         {
             Markdown = HostCommands.ExtractMarkdownSample("渲染测试")
-        });
+        }, TestContext.Current.CancellationToken);
         using SKBitmap bitmap = Decode(rendered.Image);
         Assert.Equal(TestRendering.WIDTH, bitmap.Width);
         Assert.True(bitmap.Height > 900);
@@ -334,12 +334,12 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_SoftBreakAfterInlineMarkupPreservesAsciiSpace()
+    public async Task RenderDocument_SoftBreakAfterInlineMarkupPreservesAsciiSpace()
     {
         // 行内样式后的软换行应对齐英文空格行为，而不是把两词粘成 helloworld。
-        Assert.Equal(RenderMarkdown("**hello** world"), RenderMarkdown("**hello**\nworld"));
-        Assert.Equal(RenderMarkdown("`foo` bar"), RenderMarkdown("`foo`\nbar"));
-        Assert.Equal(RenderMarkdown("**中文**测试"), RenderMarkdown("**中文**\n测试"));
+        Assert.Equal(await RenderMarkdownAsync("**hello** world"), await RenderMarkdownAsync("**hello**\nworld"));
+        Assert.Equal(await RenderMarkdownAsync("`foo` bar"), await RenderMarkdownAsync("`foo`\nbar"));
+        Assert.Equal(await RenderMarkdownAsync("**中文**测试"), await RenderMarkdownAsync("**中文**\n测试"));
     }
 
     private static void AssertEmphasis(
@@ -424,17 +424,17 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_PaginatesLongMarkdownWithCompleteEndfieldFrameOnEveryPage()
+    public async Task RenderDocument_PaginatesLongMarkdownWithCompleteEndfieldFrameOnEveryPage()
     {
         // 短文档开启分页上限时保持单页，Pages 仅 1 张且与 Image 相同。
-        RenderedDocument single = TestRendering.Images.RenderDocument(new DocumentCard
+        RenderedDocument single = await TestRendering.Images.RenderDocumentAsync(new DocumentCard
         {
             Markdown      = "# 短文档\n\n只有一小段内容。",
             Note          = "gemini-4-hydrogen · high",
             FooterRight   = "[1/10]",
             MaxPageHeight = 1600,
             MaxPageBytes  = 3 * 1024 * 1024
-        });
+        }, TestContext.Current.CancellationToken);
         Assert.Single(single.Pages);
         Assert.Same(single.Image, single.Pages[0]);
 
@@ -442,14 +442,14 @@ public sealed class CardRendererTests
         string section = "## 章节标题\n\n这是一段用于测试终末地卡片分页渲染的正文内容，需要确保每一页都独立拥有顶部墨条、信号黄斜楔、四角取景角白色面板和页脚。\n\n```csharp\npublic static int Add(int a, int b) => a + b;\n```\n\n";
         string longMarkdown = string.Concat(Enumerable.Repeat(section, 10));
         const int MAX_PAGE_HEIGHT = 1600;
-        RenderedDocument paginated = TestRendering.Images.RenderDocument(new DocumentCard
+        RenderedDocument paginated = await TestRendering.Images.RenderDocumentAsync(new DocumentCard
         {
             Markdown      = longMarkdown,
             Note          = "gemini-4-hydrogen · high",
             FooterRight   = "[2/10]",
             MaxPageHeight = MAX_PAGE_HEIGHT,
             MaxPageBytes  = 3 * 1024 * 1024
-        });
+        }, TestContext.Current.CancellationToken);
 
         Assert.True(paginated.Pages.Count >= 3);
         Assert.Same(paginated.Image, paginated.Pages[0]);
@@ -485,11 +485,294 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void RenderDocument_KeepsDisplayFormulasInHeadingsAndTableCells()
+    public async Task RenderDocument_KeepsDisplayFormulasInHeadingsAndTableCells()
     {
         // 标题与表格单元格无法单独成块，其中的 $$...$$ 就地按行内公式排版，不能被丢弃。
-        Assert.NotEqual(RenderMarkdown("## 勾股定理"), RenderMarkdown("## 勾股定理 $$a^2+b^2=c^2$$"));
-        Assert.NotEqual(RenderMarkdown("| 公式 |\n| --- |\n|  |"), RenderMarkdown("| 公式 |\n| --- |\n| $$x^2$$ |"));
+        Assert.NotEqual(await RenderMarkdownAsync("## 勾股定理"), await RenderMarkdownAsync("## 勾股定理 $$a^2+b^2=c^2$$"));
+        Assert.NotEqual(await RenderMarkdownAsync("| 公式 |\n| --- |\n|  |"), await RenderMarkdownAsync("| 公式 |\n| --- |\n| $$x^2$$ |"));
+    }
+
+    [Fact]
+    public void DocumentMarkdownPipeline_ParsesClosedRawSvgBlocksWhileKeepingOtherHtmlDisabled()
+    {
+        string markdown = """
+            前文 <b>非 SVG 标签应原样显示</b>
+
+            <svg width="100" height="40"><rect width="100" height="40"/></svg>
+
+            <svg viewBox="0 0 80 80">
+
+              <text>*不要被当成斜体* $x+1$</text>
+            </svg>
+
+            ```xml
+            <svg><circle r="5"/></svg>
+            ```
+
+            <svg> 这是一个未闭合的孤立标签
+
+            ## 后续标题不能被未闭合标签吞掉
+            """;
+
+        MarkdownDocument document = DocumentMarkdownPipeline.Parse(markdown);
+
+        List<RawSvgBlock> rawSvgs = [.. document.Descendants<RawSvgBlock>()];
+        Assert.Equal(2, rawSvgs.Count);
+        Assert.Contains("<rect width=\"100\" height=\"40\"/>", rawSvgs[0].Lines.ToString());
+        Assert.Contains("*不要被当成斜体*", rawSvgs[1].Lines.ToString());
+
+        // 围栏代码块内的 <svg> 保持为 FencedCodeBlock；任意其他 HTML 不生成 HtmlBlock。
+        Assert.Single(document.Descendants<FencedCodeBlock>());
+        Assert.Empty(document.Descendants<HtmlBlock>());
+
+        // 未闭合 <svg> 不得吞掉后面的标题块。
+        HeadingBlock heading = Assert.Single(document.Descendants<HeadingBlock>());
+        Assert.Equal(2, heading.Level);
+    }
+
+    [Fact]
+    public void SvgMarkupHelper_DetectsSvgBytesAndStripsScripts()
+    {
+        byte[] rawSvg = System.Text.Encoding.UTF8.GetBytes("<svg width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\"/></svg>");
+        byte[] bomXmlSvg = [0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 10 10\"></svg>")];
+        byte[] png = Png(16, 16);
+        byte[] incomplete = System.Text.Encoding.UTF8.GetBytes("<svg><rect/>");
+
+        Assert.True(SvgMarkupHelper.TryExtractSvgText(rawSvg, out string extracted1));
+        Assert.StartsWith("<svg", extracted1);
+        Assert.True(SvgMarkupHelper.TryExtractSvgText(bomXmlSvg, out string extracted2));
+        Assert.Contains("<svg", extracted2);
+        Assert.False(SvgMarkupHelper.TryExtractSvgText(png, out _));
+        Assert.False(SvgMarkupHelper.TryExtractSvgText(incomplete, out _));
+
+        string sanitized = SvgMarkupHelper.SanitizeSvg(
+            "<svg onload=\"alert(1)\"><script>evil()</script><script src=\"x\"/><a href=\"javascript:void(0)\"><rect width=\"10\" height=\"10\"/></a></svg>");
+        Assert.DoesNotContain("<script", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("onload=", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("javascript:", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("<rect width=\"10\" height=\"10\"/>", sanitized);
+    }
+
+    [Fact]
+    public async Task RenderDocumentAsync_SkipsDiagramRendererForPlainMarkdownAndBatchesAllFourForms()
+    {
+        FakeDiagramRenderer fake = new(item => new DiagramRenderResult
+        {
+            Id        = item.Id,
+            PngBytes  = Png(320, 180, SKColors.MediumSeaGreen),
+            CssWidth  = 320,
+            CssHeight = 180
+        });
+        CardRenderer renderer = new(TestRendering.Fonts, new RenderingOptions { Width = TestRendering.WIDTH }, fake);
+
+        // 1. 普通文档绝不触发图表渲染器。
+        await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown = "# 普通文档\n\n只含 **正文**、代码与公式 $x^2$。"
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal(0, fake.BatchCalls);
+
+        // 2. 四种语法形式一次性批量送入 RenderBatchAsync。
+        byte[] svgAttachment = System.Text.Encoding.UTF8.GetBytes("<svg width=\"40\" height=\"40\"><circle cx=\"20\" cy=\"20\" r=\"18\"/></svg>");
+        string markdown = """
+            ```mermaid
+            flowchart LR
+                A --> B
+            ```
+
+            ```svg
+            <svg width="60" height="30"><rect width="60" height="30"/></svg>
+            ```
+
+            <svg width="60" height="30"><line x1="0" y1="0" x2="60" y2="30"/></svg>
+
+            ![矢量图标](icon)
+            """;
+
+        RenderedDocument rendered = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown = markdown,
+            Images   = new Dictionary<string, byte[]> { ["icon"] = svgAttachment }
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, fake.BatchCalls);
+        Assert.Equal(4, fake.LastBatchItems.Count);
+        Assert.Equal(DiagramSourceKind.Mermaid, fake.LastBatchItems[0].Kind);
+        Assert.Equal(DiagramSourceKind.Svg, fake.LastBatchItems[1].Kind);
+        Assert.Equal(DiagramSourceKind.Svg, fake.LastBatchItems[2].Kind);
+        Assert.Equal(DiagramSourceKind.Svg, fake.LastBatchItems[3].Kind);
+
+        using SKBitmap bitmap = Decode(rendered.Image);
+        Assert.Equal(TestRendering.WIDTH, bitmap.Width);
+        Assert.True(HasPixelCloseTo(bitmap, SKColors.MediumSeaGreen));
+
+        // 3. Separate 模式下四种图形渲染为 PNG 按序进入 Attachments。
+        RenderedDocument separate = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown  = markdown,
+            Images    = new Dictionary<string, byte[]> { ["icon"] = svgAttachment },
+            ImageMode = DocumentImageMode.Separate
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal(4, separate.Attachments.Count);
+    }
+
+    [Fact]
+    public async Task RenderDocumentAsync_FallsBackPerBlockWithoutBreakingSiblingDiagrams()
+    {
+        FakeDiagramRenderer partial = new(item => item.Source.Contains("BROKEN", StringComparison.Ordinal)
+            ? new DiagramRenderResult { Id = item.Id, Error = "语法错误" }
+            : new DiagramRenderResult
+            {
+                Id        = item.Id,
+                PngBytes  = Png(240, 120, SKColors.OrangeRed),
+                CssWidth  = 240,
+                CssHeight = 120
+            });
+        CardRenderer renderer = new(TestRendering.Fonts, new RenderingOptions { Width = TestRendering.WIDTH }, partial);
+
+        byte[] brokenSvg = System.Text.Encoding.UTF8.GetBytes("<svg>BROKEN</svg>");
+        RenderedDocument rendered = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown = """
+                ```mermaid
+                flowchart LR
+                    A --> B
+                ```
+
+                ```mermaid
+                BROKEN syntax
+                ```
+
+                ```svg
+                <svg>BROKEN</svg>
+                ```
+
+                <svg width="20" height="20">BROKEN</svg>
+
+                ![降级说明](bad)
+                """,
+            Images = new Dictionary<string, byte[]> { ["bad"] = brokenSvg }
+        }, TestContext.Current.CancellationToken);
+
+        using SKBitmap bitmap = Decode(rendered.Image);
+        Assert.Equal(TestRendering.WIDTH, bitmap.Width);
+        // 正常块已渲染为图片（橙红色），坏 mermaid/svg 块降级为终末地暗色代码块（含暗色代码块背景）。
+        Assert.True(HasPixelCloseTo(bitmap, SKColors.OrangeRed));
+        Assert.True(HasPixelCloseTo(bitmap, CodeHighlighter.Background));
+    }
+
+    [Fact]
+    public async Task RenderDocumentAsync_SplitsMarkdownAtImagesOnlyWhenPaginationIsNeeded()
+    {
+        byte[] smallPhoto = Png(200, 120, SKColors.CornflowerBlue);
+        byte[] tallPhoto = Png(900, 1500, SKColors.Crimson);
+        byte[] diagramPng = Png(1200, 1500, SKColors.Teal);
+
+        FakeDiagramRenderer fake = new(item => new DiagramRenderResult
+        {
+            Id        = item.Id,
+            PngBytes  = diagramPng,
+            CssWidth  = 600,
+            CssHeight = 1200
+        });
+        CardRenderer renderer = new(TestRendering.Fonts, new RenderingOptions { Width = TestRendering.WIDTH }, fake);
+
+        // 1. 开启分页但单页装得下：仍保持单张图文一体终末地卡片，不拆页。
+        RenderedDocument fitsSingle = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown      = "前文说明。\n\n![小图](small)\n\n后文总结。",
+            Images        = new Dictionary<string, byte[]> { ["small"] = smallPhoto },
+            MaxPageHeight = 1600,
+            MaxPageBytes  = 3 * 1024 * 1024
+        }, TestContext.Current.CancellationToken);
+        Assert.Single(fitsSingle.Pages);
+        using (SKBitmap singleBitmap = Decode(fitsSingle.Image))
+        {
+            Assert.Equal(TestRendering.WIDTH, singleBitmap.Width);
+            Assert.True(HasPixelCloseTo(singleBitmap, SKColors.CornflowerBlue));
+        }
+
+        // 2. 整篇超出单页上限且含普通位图：按图片位置截断为 [前文卡片, 原始位图, 后文卡片]。
+        RenderedDocument splitPhoto = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown      = "# 第一部分\n\n图片前的说明文字。\n\n![高清原图](tall)\n\n## 第二部分\n\n图片后的分析文字。",
+            Images        = new Dictionary<string, byte[]> { ["tall"] = tallPhoto },
+            Note          = "测试",
+            FooterRight   = "[1/5]",
+            MaxPageHeight = 1400,
+            MaxPageBytes  = 3 * 1024 * 1024
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(3, splitPhoto.Pages.Count);
+        Assert.Same(splitPhoto.Image, splitPhoto.Pages[0]);
+        Assert.Equal(tallPhoto, splitPhoto.Pages[1]);
+        AssertEndfieldCardFrame(splitPhoto.Pages[0]);
+        AssertEndfieldCardFrame(splitPhoto.Pages[2]);
+
+        // 3. 含超高 Mermaid 图表且超单页：按图表位置截断，中间直接输出白底高清图表 PNG，不套终末地外框。
+        RenderedDocument splitDiagram = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown = """
+                图前正文。
+
+                ```mermaid
+                flowchart TD
+                    A --> B
+                ```
+
+                图后正文。
+                """,
+            MaxPageHeight = 1400,
+            MaxPageBytes  = 3 * 1024 * 1024
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(3, splitDiagram.Pages.Count);
+        Assert.Equal(diagramPng, splitDiagram.Pages[1]);
+        AssertEndfieldCardFrame(splitDiagram.Pages[0]);
+        AssertEndfieldCardFrame(splitDiagram.Pages[2]);
+
+        // 4. 同一段落中「前文 ![图](tall) 后文」也能在图片位置准确截断。
+        RenderedDocument inlineParagraphSplit = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown      = "同一段前文 ![高清图](tall) 同一段后文",
+            Images        = new Dictionary<string, byte[]> { ["tall"] = tallPhoto },
+            MaxPageHeight = 1400,
+            MaxPageBytes  = 3 * 1024 * 1024
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(3, inlineParagraphSplit.Pages.Count);
+        Assert.Equal(tallPhoto, inlineParagraphSplit.Pages[1]);
+
+        // 5. 整篇仅有一张超高 Mermaid 图且无文字：直接输出该高清图，不生成空白卡片页。
+        RenderedDocument diagramOnly = await renderer.RenderDocumentAsync(new DocumentCard
+        {
+            Markdown = """
+                ```mermaid
+                flowchart TD
+                    A --> B
+                ```
+                """,
+            MaxPageHeight = 1400,
+            MaxPageBytes  = 3 * 1024 * 1024
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Single(diagramOnly.Pages);
+        Assert.Equal(diagramPng, diagramOnly.Pages[0]);
+    }
+
+    private static void AssertEndfieldCardFrame(byte[] pageBytes)
+    {
+        using SKBitmap bitmap = Decode(pageBytes);
+        Assert.Equal(TestRendering.WIDTH, bitmap.Width);
+        float scale = TestRendering.WIDTH / CardCanvas.WIDTH;
+        int topBarY = (int)(DocumentRenderer.TOP_BAR * scale / 2f);
+        int edgeY = (int)((DocumentRenderer.TOP_BAR + 3f) * scale);
+        int panelCenterX = TestRendering.WIDTH / 2;
+        int panelTopY = (int)((DocumentRenderer.TOP_BAR + DocumentRenderer.PANEL_GAP + 6f) * scale);
+
+        AssertColorClose(CardPalette.Ink, bitmap.GetPixel(panelCenterX, topBarY));
+        AssertColorClose(CardPalette.Signal, bitmap.GetPixel(40, edgeY));
+        AssertColorClose(CardPalette.Paper, bitmap.GetPixel(panelCenterX, panelTopY));
     }
 
     [Fact]
@@ -497,13 +780,16 @@ public sealed class CardRendererTests
     {
         string defaultSample = HostCommands.ExtractMarkdownSample("渲染测试");
         Assert.Contains("# Markdown 渲染测试", defaultSample);
+        Assert.Contains("```mermaid", defaultSample);
+        Assert.Contains("```svg", defaultSample);
         Assert.Equal(defaultSample, HostCommands.ExtractMarkdownSample("md测试   "));
 
         string custom = HostCommands.ExtractMarkdownSample("md测试\n# 自定义标题\n$x+1$");
         Assert.Equal("# 自定义标题\n$x+1$", custom);
     }
 
-    private static byte[] RenderMarkdown(string markdown) => TestRendering.Images.RenderDocument(new DocumentCard { Markdown = markdown }).Image;
+    private static async Task<byte[]> RenderMarkdownAsync(string markdown) =>
+        (await TestRendering.Images.RenderDocumentAsync(new DocumentCard { Markdown = markdown }, TestContext.Current.CancellationToken)).Image;
 
     private static bool HasPixelCloseTo(SKBitmap bitmap, SKColor expected)
     {
@@ -537,12 +823,38 @@ public sealed class CardRendererTests
             Hint = "发送 看看有人问 页码 翻页"
         };
 
-    private static byte[] Png(int width, int height)
+    private static byte[] Png(int width, int height) => Png(width, height, SKColors.SteelBlue);
+
+    private static byte[] Png(int width, int height, SKColor fill)
     {
         using SKBitmap bitmap = new(width, height);
-        bitmap.Erase(SKColors.SteelBlue);
+        bitmap.Erase(fill);
         using SKData data = bitmap.Encode(SKEncodedImageFormat.Png, 100);
         return data.ToArray();
+    }
+
+    private sealed class FakeDiagramRenderer : IDiagramRenderer
+    {
+        private readonly Func<DiagramRenderItem, DiagramRenderResult> _handler;
+
+        public FakeDiagramRenderer(Func<DiagramRenderItem, DiagramRenderResult> handler) => _handler = handler;
+
+        public int BatchCalls { get; private set; }
+
+        public IReadOnlyList<DiagramRenderItem> LastBatchItems { get; private set; } = [];
+
+        public Task<IReadOnlyDictionary<string, DiagramRenderResult>> RenderBatchAsync(
+            IReadOnlyList<DiagramRenderItem> items,
+            float                            deviceScale,
+            CancellationToken                cancellationToken)
+        {
+            BatchCalls++;
+            LastBatchItems = [.. items];
+            Dictionary<string, DiagramRenderResult> results = new(StringComparer.Ordinal);
+            foreach (DiagramRenderItem item in items)
+                results[item.Id] = _handler(item);
+            return Task.FromResult<IReadOnlyDictionary<string, DiagramRenderResult>>(results);
+        }
     }
 
     private static SKBitmap Decode(byte[] png) => SKBitmap.Decode(png);
