@@ -228,7 +228,7 @@ public sealed class NanocellSessionManager : IDisposable
             string? libPath = NanocellNative.DiscoverLibraryPath(settings.NativeLibraryPath, _dataDirectory);
             if (libPath is null)
             {
-                _loadFailureReason = $"未找到 {NanocellNative.PlatformLibraryFileName}，请在面板配置动态库路径或将其放入插件 assets/native/{NanocellNative.CurrentRid}/";
+                _loadFailureReason = $"未找到 {NanocellNative.PlatformLibraryFileName}，请将其放入宿主目录或通过面板配置动态库路径";
                 throw new InvalidOperationException(_loadFailureReason);
             }
 

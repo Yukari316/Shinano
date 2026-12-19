@@ -572,7 +572,18 @@ public sealed class GeminiPtcAndMultimodalTests
         string pyStubs = session.GenerateStubs("py");
         Assert.Contains("async def echo_double", pyStubs, StringComparison.Ordinal);
 
-        // 2. TypeScript (L1 QuickJS-NG + Oxc) 读取 /inbox 并调用 C# PTC 工具写回 /work
+        // 2. 验证 0 字节空文件写入/读取、大中文 UTF-8 池化写入与强 GC 后的静态回调稳定性
+        session.WriteFile("/work/empty.bin", []);
+        Assert.Empty(session.ReadFile("/work/empty.bin"));
+        string largeCjk = string.Concat(Enumerable.Repeat("终末地沙箱零拷贝测试", 256));
+        session.WriteFile("/work/cjk.txt", Encoding.UTF8.GetBytes(largeCjk));
+        Assert.Equal(largeCjk, Encoding.UTF8.GetString(session.ReadFile("/work/cjk.txt")));
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // 3. TypeScript (L1 QuickJS-NG + Oxc) 读取 /inbox 并调用 C# PTC 工具写回 /work
         NanocellExecResult tsRes = await session.ExecAsync(
             new NanocellExecRequest
             {
@@ -591,7 +602,7 @@ public sealed class GeminiPtcAndMultimodalTests
         Assert.Equal("42", tsRes.ValueJson);
         Assert.Equal("from-inbox:42", Encoding.UTF8.GetString(session.ReadFile("/work/out.txt")));
 
-        // 3. Python 3 (L1 Monty) 直接 await echo_double(x=15) 并读取上一步产物
+        // 4. Python 3 (L1 Monty) 直接 await echo_double(x=15) 并读取上一步产物
         NanocellExecResult pyRes = await session.ExecAsync(
             new NanocellExecRequest
             {
