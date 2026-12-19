@@ -1,10 +1,13 @@
 using System.Globalization;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Shinano.Framework.Commands;
 using Shinano.Framework.Plugins;
 using Shinano.Framework.Rendering;
 using Shinano.Plugin.Gemini.Api;
+using Shinano.Plugin.Gemini.Media;
 using Shinano.Plugin.Gemini.Persistence;
+using Shinano.Plugin.Gemini.Sandbox;
 using Sora.Core.Enums;
 using Sora.Core.Types;
 using Sora.Entities.Events;
@@ -15,8 +18,8 @@ namespace Shinano.Plugin.Gemini.Chat;
 /// <summary>
 /// Gemini 普通事件消息处理器：按响应白名单过滤群聊与好友私聊（忽略临时会话），通过
 /// <see cref="GeminiTriggerParser" /> 精确区分群共享会话、群内个人会话与好友私聊会话，
-/// 处理新对话清空命令、群共享自动增量聊天记录拉取、图片 14 MiB 压缩、按发言者全局冷却、
-/// 超过延迟阈值的等待进度提示、多步 Tool Call 服务端交互与终末地长文卡片回复。
+/// 处理新对话清空命令、原生多模态附件入站与 Gemini Files API 优先上传、群共享自动增量聊天记录拉取、
+/// 沙箱 PTC 按需绑定与富媒体结构化出站、按发言者全局冷却、超时等待提示与终末地长文卡片回复。
 /// 回复聊天的只有固定文案，失败原因只写日志。
 /// </summary>
 public sealed class GeminiMessageHandler
@@ -26,13 +29,19 @@ public sealed class GeminiMessageHandler
     private readonly GeminiScopeStore              _scope;
     private readonly GeminiModelSettingsStore      _modelSettings;
     private readonly GeminiToolSettingsStore       _toolSettings;
+    private readonly GeminiSandboxSettingsStore    _sandboxSettings;
+    private readonly GeminiSpeechSettingsStore     _speechSettings;
+    private readonly GeminiOutboundSettingsStore   _outboundSettings;
     private readonly GeminiUsageStore              _usage;
+    private readonly GeminiFilesClient             _filesClient;
     private readonly GeminiToolExecutor            _executor;
     private readonly GeminiCooldownTracker         _cooldown;
     private readonly GeminiInputReader             _inputReader;
     private readonly GeminiGroupHistoryReader      _historyReader;
     private readonly GeminiTurnHistoryTracker      _turnTracker;
     private readonly GeminiConversationStore       _conversations;
+    private readonly NanocellSessionManager        _sandboxManager;
+    private readonly GeminiOutboundSender          _outboundSender;
     private readonly IPluginConfig<GeminiConfig>   _config;
     private readonly IPluginSecrets<GeminiSecrets> _secrets;
     private readonly IPluginImages                 _images;
@@ -46,13 +55,19 @@ public sealed class GeminiMessageHandler
         GeminiScopeStore              scope,
         GeminiModelSettingsStore      modelSettings,
         GeminiToolSettingsStore       toolSettings,
+        GeminiSandboxSettingsStore    sandboxSettings,
+        GeminiSpeechSettingsStore     speechSettings,
+        GeminiOutboundSettingsStore   outboundSettings,
         GeminiUsageStore              usage,
+        GeminiFilesClient             filesClient,
         GeminiToolExecutor            executor,
         GeminiCooldownTracker         cooldown,
         GeminiInputReader             inputReader,
         GeminiGroupHistoryReader      historyReader,
         GeminiTurnHistoryTracker      turnTracker,
         GeminiConversationStore       conversations,
+        NanocellSessionManager        sandboxManager,
+        GeminiOutboundSender          outboundSender,
         IPluginConfig<GeminiConfig>   config,
         IPluginSecrets<GeminiSecrets> secrets,
         IPluginImages                 images,
@@ -61,23 +76,29 @@ public sealed class GeminiMessageHandler
         TimeProvider                  time,
         ILogger<GeminiMessageHandler> logger)
     {
-        _scope         = scope;
-        _modelSettings = modelSettings;
-        _toolSettings  = toolSettings;
-        _usage         = usage;
-        _executor      = executor;
-        _cooldown      = cooldown;
-        _inputReader   = inputReader;
-        _historyReader = historyReader;
-        _turnTracker   = turnTracker;
-        _conversations = conversations;
-        _config        = config;
-        _secrets       = secrets;
-        _images        = images;
-        _agentTools    = agentTools;
-        _bot           = bot;
-        _time          = time;
-        _logger        = logger;
+        _scope            = scope;
+        _modelSettings    = modelSettings;
+        _toolSettings     = toolSettings;
+        _sandboxSettings  = sandboxSettings;
+        _speechSettings   = speechSettings;
+        _outboundSettings = outboundSettings;
+        _usage            = usage;
+        _filesClient      = filesClient;
+        _executor         = executor;
+        _cooldown         = cooldown;
+        _inputReader      = inputReader;
+        _historyReader    = historyReader;
+        _turnTracker      = turnTracker;
+        _conversations    = conversations;
+        _sandboxManager   = sandboxManager;
+        _outboundSender   = outboundSender;
+        _config           = config;
+        _secrets          = secrets;
+        _images           = images;
+        _agentTools       = agentTools;
+        _bot              = bot;
+        _time             = time;
+        _logger           = logger;
     }
 
     /// <summary>处理一条收到的消息事件。</summary>
@@ -107,7 +128,7 @@ public sealed class GeminiMessageHandler
         GeminiSessionKind sessionKind = trigger.SessionKind;
         string session = FormatSession(sessionKind, groupId, userId);
 
-        // 新对话清空命令：受白名单约束、不消耗冷却、终止事件链。
+        // 新对话清空命令：受白名单约束、不消耗冷却、终止事件链（同时清理沙箱与 Files API 文件）。
         if (trigger.IsResetCommand)
         {
             e.IsContinueEventChain = false;
@@ -117,7 +138,7 @@ public sealed class GeminiMessageHandler
             return;
         }
 
-        // 纯前缀且不带图片、未引用消息时直接静默忽略，不占事件链也不消耗冷却。
+        // 纯前缀且不带媒体、未引用消息时直接静默忽略，不占事件链也不消耗冷却。
         if (trigger.AfterPrefix.Length == 0 && !trigger.HasImageOrReply)
             return;
 
@@ -130,7 +151,6 @@ public sealed class GeminiMessageHandler
             return;
         }
 
-        // 先占用会话与冷却再读取输入，生成中或冷却中的触发不必下载图片。
         int maxTurns = sessionKind switch
         {
             GeminiSessionKind.GroupShared   => config.GroupSharedMaxTurns,
@@ -174,7 +194,6 @@ public sealed class GeminiMessageHandler
         Func<long, string?>? resolveName = isGroup
             ? uid => memberNames.TryGetValue(uid, out string? name) ? name : null
             : null;
-        // 若消息包含被 @ 的成员且协议未带显示名，重新用群名片缓存格式化一次正文。
         GeminiTriggerMatch resolvedTrigger = isGroup && trigger.MentionedUserIds.Count > 0
             ? GeminiTriggerParser.TryParse(e.Message.Body, isGroup, selfId, prefix, resolveName) ?? trigger
             : trigger;
@@ -186,7 +205,6 @@ public sealed class GeminiMessageHandler
         }
         catch
         {
-            // 异常由宿主记录；先释放占用，否则该会话/发言者会一直被视为生成中。
             ReleaseTurn(lease, ticket);
             throw;
         }
@@ -229,21 +247,21 @@ public sealed class GeminiMessageHandler
             }
         }
 
-        GeminiImageBudgetResult imageBudget = GeminiImageCompressor.FitWithinBudget(
-            input.Images,
-            autoHistory.LoadedImages,
-            GeminiApiClient.MAX_INLINE_MEDIA_BYTES);
-        if (imageBudget.PromptExceededBudget)
+        // 优先经 Gemini Files API 上传全部入站与历史媒体，避免 Interactions API 因大内联负载在轮询期间超时；
+        // 仅对 Files API 不可用而回退为内联字节的图片/媒体应用 14 MiB 内联体积预算压缩。
+        (List<GeminiMediaPart> preparedPromptImages, List<IndexedMedia> preparedHistoryImages, List<GeminiMediaPart> preparedNativeMedia, bool promptTooLarge) =
+            await PrepareTurnMediaAsync(lease.SessionKey, config, apiKey, input.Images, autoHistory.LoadedImages, input.NativeMedia, CancellationToken.None);
+        if (promptTooLarge)
         {
             ReleaseTurn(lease, ticket);
-            _logger.LogWarning("Gemini 输入图片压缩后仍超过 14 MiB：{Session}，发言者 {UserId}", session, (long)userId);
-            await e.ReplyAsync(new MessageBody(ReplyTexts.IMAGE_TOO_LARGE));
+            _logger.LogWarning("Gemini 输入媒体压缩与 Files API 均无法满足体积上限：{Session}，发言者 {UserId}", session, (long)userId);
+            await e.ReplyAsync(new MessageBody(input.NativeMedia.Count > 0 ? ReplyTexts.MEDIA_TOO_LARGE : ReplyTexts.IMAGE_TOO_LARGE));
             return;
         }
 
-        List<GeminiMediaPart> combinedImages = new(imageBudget.PromptImages.Count + imageBudget.KeptHistoryImages.Count);
-        combinedImages.AddRange(imageBudget.PromptImages);
-        foreach (IndexedMedia kept in imageBudget.KeptHistoryImages)
+        List<GeminiMediaPart> combinedImages = new(preparedPromptImages.Count + preparedHistoryImages.Count);
+        combinedImages.AddRange(preparedPromptImages);
+        foreach (IndexedMedia kept in preparedHistoryImages)
             combinedImages.Add(kept.Media);
 
         string promptText = BuildFinalPrompt(
@@ -252,17 +270,19 @@ public sealed class GeminiMessageHandler
             memberNames,
             input.Prompt,
             autoHistory,
-            imageBudget.KeptHistoryImages,
-            imageBudget.PromptImages.Count);
+            preparedHistoryImages,
+            preparedPromptImages.Count,
+            input.RawAttachments);
 
         GeminiModelSettingsRecord settings = _modelSettings.Current;
         string model = GeminiModelCapabilities.NormalizeModelId(settings.Model);
         if (model.Length == 0) model = GeminiModelCapabilities.DEFAULT_MODEL;
-        // 空 effort 表示保存模型时已确认它不支持思考，不能再按模型名推断出档位。
         string effort = settings.Effort.Length == 0 ? string.Empty : GeminiModelCapabilities.NormalizeEffort(model, settings.Effort);
 
         AgentSessionKind toolSessionKind = ToAgentSessionKind(sessionKind);
         IReadOnlyList<RegisteredAgentTool> activeTools = ResolveActiveTools(sessionKind);
+        string effectiveSystemPrompt = BuildEffectiveSystemPrompt(settings.SystemPrompt ?? string.Empty, activeTools);
+
         string turnId = Guid.NewGuid().ToString("N");
         List<long> turnConsumedIds = [.. lease.ConsumedMessageIds];
         if (triggerMessageId > 0) turnConsumedIds.Add(triggerMessageId);
@@ -270,7 +290,7 @@ public sealed class GeminiMessageHandler
             turnConsumedIds.Add(historyMsg.MessageId);
 
         _logger.LogInformation(
-            "Gemini 触发对话：{Session}，发言者 {UserId}，模型 {Model}（effort={Effort}），轮数 [{Turn}/{Limit}]{ResetFlag}，自动历史 {HistoryCount} 条，可用工具 {ToolCount} 个，文本 {TextLength} 字，图片 {ImageCount} 张",
+            "Gemini 触发对话：{Session}，发言者 {UserId}，模型 {Model}（effort={Effort}），轮数 [{Turn}/{Limit}]{ResetFlag}，自动历史 {HistoryCount} 条，可用工具 {ToolCount} 个，文本 {TextLength} 字，图片 {ImageCount} 张，原生媒体 {NativeMediaCount} 项",
             session,
             (long)userId,
             model,
@@ -281,7 +301,8 @@ public sealed class GeminiMessageHandler
             autoHistory.Messages.Count,
             activeTools.Count,
             promptText.Length,
-            combinedImages.Count);
+            combinedImages.Count,
+            preparedNativeMedia.Count);
 
         GeminiGenerateRequest request = new()
         {
@@ -290,10 +311,11 @@ public sealed class GeminiMessageHandler
             ApiKey                = apiKey,
             Model                 = model,
             Effort                = effort,
-            SystemPrompt          = settings.SystemPrompt ?? string.Empty,
+            SystemPrompt          = effectiveSystemPrompt,
             PreviousInteractionId = lease.PreviousInteractionId,
             Prompt                = promptText,
             Images                = combinedImages,
+            Media                 = preparedNativeMedia,
             IncludeThoughts       = config.IncludeThoughts,
             EnableGoogleSearch    = config.EnableGoogleSearch,
             MaxSearchSources      = config.MaxSearchSources,
@@ -314,6 +336,8 @@ public sealed class GeminiMessageHandler
         using IDisposable? turnScope = isGroup
             ? _turnTracker.BeginTurn(turnId, autoHistory.OldestCursor, turnConsumedIds, memberNames)
             : null;
+        using IDisposable sandboxBinding = _sandboxManager.BindTurn(turnId, lease.SessionKey, invocationContext, activeTools, input.RawAttachments);
+        using TurnOutboundScope outboundScope = _outboundSender.BeginTurn(turnId);
         using SlowReplyNoticeGuard slowNotice = StartSlowReplyNotice(e, config.SlowReplyNoticeSeconds);
 
         GeminiTurnExecutionResult execution;
@@ -324,7 +348,8 @@ public sealed class GeminiMessageHandler
                 activeTools,
                 invocationContext,
                 config.MaxToolCallSteps,
-                CancellationToken.None);
+                CancellationToken.None,
+                lease.SessionKey);
         }
         catch (GeminiTurnExecutionException wrapped) when (wrapped.InnerException is GeminiApiTimeoutException timeoutException)
         {
@@ -389,7 +414,8 @@ public sealed class GeminiMessageHandler
 
         GeminiGenerateResponse response = execution.Response;
         decimal costUsd = execution.CostUsd;
-        if (string.IsNullOrWhiteSpace(response.AnswerText))
+        bool alreadyDelivered = outboundScope.State.DeliveredCount > 0;
+        if (string.IsNullOrWhiteSpace(response.AnswerText) && !alreadyDelivered)
         {
             ReleaseTurn(lease, ticket);
             await _usage.RecordAsync(model, succeeded: false, response.Usage, costUsd);
@@ -429,39 +455,138 @@ public sealed class GeminiMessageHandler
 
         _conversations.CommitTurn(lease, response.InteractionId, turnTotalTokens, nextWatermark, newlyConsumed);
 
-        string markdown = GeminiReplyFormatter.BuildMarkdown(response, config.IncludeThoughts, config.EnableGoogleSearch);
-        string footerLeft = GeminiReplyFormatter.BuildFooterLeft(model, effort);
-        double speed = response.Usage?.TokensPerSecond(response.Elapsed) ?? 0;
-        string footerRight = GeminiReplyFormatter.BuildFooterRight(lease.TurnNumber, lease.TurnLimit, speed, conversationTotalTokens);
         try
         {
-            await ReplyCardOrFallbackAsync(e, markdown, footerLeft, footerRight);
+            if (!string.IsNullOrWhiteSpace(response.AnswerText))
+            {
+                int shortThreshold = _outboundSettings.Current.ShortPlainTextThreshold;
+                if (!alreadyDelivered
+                    && shortThreshold > 0
+                    && ShouldSendPlainText(response, config, shortThreshold))
+                {
+                    await e.ReplyAsync(new MessageBody(response.AnswerText));
+                }
+                else
+                {
+                    string markdown = GeminiReplyFormatter.BuildMarkdown(response, config.IncludeThoughts, config.EnableGoogleSearch);
+                    string footerLeft = GeminiReplyFormatter.BuildFooterLeft(model, effort);
+                    double speed = response.Usage?.TokensPerSecond(response.Elapsed) ?? 0;
+                    string footerRight = GeminiReplyFormatter.BuildFooterRight(lease.TurnNumber, lease.TurnLimit, speed, conversationTotalTokens);
+                    await ReplyCardOrFallbackAsync(e, markdown, footerLeft, footerRight);
+                }
+            }
         }
         finally
         {
-            // 冷却从回复发出后开始计时。
             _cooldown.Complete(ticket);
         }
 
         _logger.LogInformation(
-            "Gemini 回复完成：{Session}，发言者 {UserId}，轮数 [{Turn}/{Limit}]，工具步数 {ToolSteps}，轮询 {PollCount} 次，回复 {AnswerLength} 字，总耗时 {ElapsedMs} ms，{Usage}",
+            "Gemini 回复完成：{Session}，发言者 {UserId}，轮数 [{Turn}/{Limit}]，工具步数 {ToolSteps}，结构化出站 {OutboundCount} 条，轮询 {PollCount} 次，回复 {AnswerLength} 字，总耗时 {ElapsedMs} ms，{Usage}",
             session,
             (long)userId,
             lease.TurnNumber,
             lease.TurnLimit,
             execution.ToolCallSteps,
+            outboundScope.State.DeliveredCount,
             response.PollCount,
             response.AnswerText.Length,
             (long)response.Elapsed.TotalMilliseconds,
             response.Usage?.FormatSummary(response.Elapsed, costUsd) ?? "未返回 token 用量");
     }
 
-    private IReadOnlyList<RegisteredAgentTool> ResolveActiveTools(GeminiSessionKind sessionKind) =>
-        SelectActiveTools(
+    private async Task<(List<GeminiMediaPart> PromptImages, List<IndexedMedia> HistoryImages, List<GeminiMediaPart> NativeMedia, bool PromptTooLarge)> PrepareTurnMediaAsync(
+        GeminiSessionKey               sessionKey,
+        GeminiConfig                   config,
+        string                         apiKey,
+        IReadOnlyList<GeminiMediaPart> promptImages,
+        IReadOnlyList<IndexedMedia>    historyImages,
+        IReadOnlyList<GeminiMediaPart> nativeMedia,
+        CancellationToken              ct)
+    {
+        List<GeminiMediaPart> uriPromptImages = [];
+        List<GeminiMediaPart> inlinePromptImages = [];
+        foreach (GeminiMediaPart img in promptImages)
+        {
+            GeminiMediaPart? uploaded = await _filesClient.UploadOrFallbackAsync(sessionKey, config.BaseUrl, config.ProxyUrl, apiKey, img, ct);
+            if (uploaded is null)
+                return ([], [], [], true);
+            if (!string.IsNullOrWhiteSpace(uploaded.FileUri))
+                uriPromptImages.Add(uploaded);
+            else
+                inlinePromptImages.Add(uploaded);
+        }
+
+        List<IndexedMedia> uriHistoryImages = [];
+        List<IndexedMedia> inlineHistoryImages = [];
+        foreach (IndexedMedia item in historyImages)
+        {
+            GeminiMediaPart? uploaded = await _filesClient.UploadOrFallbackAsync(sessionKey, config.BaseUrl, config.ProxyUrl, apiKey, item.Media, ct);
+            if (uploaded is null) continue;
+            if (!string.IsNullOrWhiteSpace(uploaded.FileUri))
+                uriHistoryImages.Add(new IndexedMedia { Key = item.Key, Media = uploaded });
+            else
+                inlineHistoryImages.Add(new IndexedMedia { Key = item.Key, Media = uploaded });
+        }
+
+        List<GeminiMediaPart> preparedNative = [];
+        long inlineNativeBytes = 0;
+        foreach (GeminiMediaPart media in nativeMedia)
+        {
+            GeminiMediaPart? uploaded = await _filesClient.UploadOrFallbackAsync(sessionKey, config.BaseUrl, config.ProxyUrl, apiKey, media, ct);
+            if (uploaded is null)
+                return ([], [], [], true);
+
+            if (string.IsNullOrWhiteSpace(uploaded.FileUri))
+            {
+                inlineNativeBytes += uploaded.Data.Length;
+                if (inlineNativeBytes > GeminiApiClient.MAX_INLINE_MEDIA_BYTES)
+                    return ([], [], [], true);
+            }
+
+            preparedNative.Add(uploaded);
+        }
+
+        long remainingInlineBudget = Math.Max(0, GeminiApiClient.MAX_INLINE_MEDIA_BYTES - inlineNativeBytes);
+        if (inlinePromptImages.Count > 0 || inlineHistoryImages.Count > 0)
+        {
+            GeminiImageBudgetResult budget = GeminiImageCompressor.FitWithinBudget(
+                inlinePromptImages,
+                inlineHistoryImages,
+                remainingInlineBudget);
+            if (budget.PromptExceededBudget)
+                return ([], [], [], true);
+
+            uriPromptImages.AddRange(budget.PromptImages);
+            uriHistoryImages.AddRange(budget.KeptHistoryImages);
+            uriHistoryImages.Sort((a, b) => a.Key.CompareTo(b.Key));
+        }
+
+        return (uriPromptImages, uriHistoryImages, preparedNative, false);
+    }
+
+    private IReadOnlyList<RegisteredAgentTool> ResolveActiveTools(GeminiSessionKind sessionKind)
+    {
+        bool sandboxEnabled = _sandboxSettings.Current.Enabled;
+        GeminiSpeechSettingsRecord speech = _speechSettings.Current;
+        bool speechEnabled = speech.Enabled && !string.IsNullOrWhiteSpace(speech.BaseUrl);
+        bool cloneEnabled = speechEnabled && speech.AllowVoiceClone;
+
+        return SelectActiveTools(
             sessionKind,
             _toolSettings.ToolCallEnabled,
             _agentTools.GetAvailableTools(),
-            _toolSettings.IsToolEnabled);
+            (name, isReadOnly) =>
+            {
+                if (!sandboxEnabled && name is GeminiSandboxTools.TOOL_SANDBOX_EXEC or GeminiSandboxTools.TOOL_SANDBOX_FILES)
+                    return false;
+                if (!speechEnabled && name is GeminiSpeechClient.TOOL_TTS_LIST_VOICES or GeminiSpeechClient.TOOL_TTS_SYNTHESIZE or GeminiSpeechClient.TOOL_TTS_CLONE)
+                    return false;
+                if (!cloneEnabled && name == GeminiSpeechClient.TOOL_TTS_CLONE)
+                    return false;
+                return _toolSettings.IsToolEnabled(name, isReadOnly);
+            });
+    }
 
     /// <summary>将 Gemini 对话上下文类型映射为跨插件 Agent 工具的会话范围（群聊不区分群共享与群内个人）。</summary>
     internal static AgentSessionKind ToAgentSessionKind(GeminiSessionKind sessionKind) =>
@@ -489,17 +614,82 @@ public sealed class GeminiMessageHandler
         return active;
     }
 
-    private string BuildFinalPrompt(
-        GeminiSessionKind                 sessionKind,
-        MessageReceivedEvent              e,
-        IReadOnlyDictionary<long, string> memberNames,
-        string                            prompt,
-        GroupHistoryDraft                 autoHistory,
-        IReadOnlyList<IndexedMedia>       keptHistoryImages,
-        int                               promptImageCount)
+    internal static string BuildEffectiveSystemPrompt(string userSystemPrompt, IReadOnlyList<RegisteredAgentTool> activeTools)
     {
+        if (activeTools.Count == 0)
+            return userSystemPrompt;
+
+        HashSet<string> names = [.. activeTools.Select(t => t.Definition.Name)];
+        bool hasSandbox = names.Contains(GeminiSandboxTools.TOOL_SANDBOX_EXEC);
+        bool hasOutbound = names.Contains(GeminiOutboundSender.TOOL_SEND_MESSAGE);
+        bool hasMediaFetch = names.Contains(GeminiMediaTools.TOOL_FETCH_CHAT_MEDIA) || names.Contains(GeminiMediaTools.TOOL_LIST_GROUP_FILES);
+        bool hasTts = names.Contains(GeminiSpeechClient.TOOL_TTS_SYNTHESIZE);
+
+        if (!hasSandbox && !hasOutbound && !hasMediaFetch && !hasTts)
+            return userSystemPrompt;
+
+        StringBuilder guidance = new();
+        guidance.AppendLine("[运行环境能力指引]");
+        guidance.AppendLine("- 普通闲聊、问答或单步文字解释请直接用自然语言回答，无需启动沙箱。");
+
+        if (hasSandbox)
+        {
+            guidance.AppendLine("- 需要编写代码、处理文件、绘制 SVG/HTML 并转成图片/GIF、转码音视频、或在一次执行中编排多个工具（PTC）时，请调用 gemini_sandbox_exec（tier 可选 ts/py/bash，工作目录 /work，入站附件位于 /inbox）。");
+            guidance.AppendLine("- 沙箱内通过 await ptc.<工具名>(args)（TS/JS）、await <工具名>(**kwargs)（Python）或命令名（Bash）可直接调用全部已启用工具，以及三个内置受控外部工具：render_svg_or_html（离网无头浏览器渲染 SVG/HTML 单帧或多帧序列）、media_transcode（ffmpeg 转码/剪辑/合成高质量 GIF）、media_probe（ffprobe 媒体元数据）。需要精确签名时可调用 gemini_sandbox_files(action=\"stubs\")。");
+        }
+
+        if (hasOutbound)
+            guidance.AppendLine("- 需要发送纯文本、终末地长文卡片、图片/GIF 动图、语音条或文件时，请调用 gemini_send_message（可组合多项；发完最终内容后如无补充文字可直接输出空内容结束本轮）。");
+
+        if (hasMediaFetch)
+            guidance.AppendLine("- 聊天记录中只包含媒体轻量占位（如 media:123），需要查看/聆听历史语音、视频、原图或群文件时，请按需调用 gemini_fetch_chat_media、gemini_list_group_files 与 gemini_fetch_group_file。");
+
+        if (hasTts)
+            guidance.AppendLine("- 需要语音回复时，可用 gemini_tts_list_voices 搜索音色、gemini_tts_synthesize 合成音频到沙箱路径，再通过 gemini_send_message 的 audio 类型发送。");
+
+        string block = guidance.ToString().Trim();
+        return string.IsNullOrWhiteSpace(userSystemPrompt)
+            ? block
+            : $"{userSystemPrompt.Trim()}\n\n{block}";
+    }
+
+    private static bool ShouldSendPlainText(GeminiGenerateResponse response, GeminiConfig config, int threshold)
+    {
+        if (response.AnswerText.Length > threshold)
+            return false;
+        if (config.IncludeThoughts && !string.IsNullOrWhiteSpace(response.ThoughtSummary))
+            return false;
+        if (config.EnableGoogleSearch && response.Sources.Count > 0)
+            return false;
+        if (response.AnswerText.Contains("```", StringComparison.Ordinal)
+            || response.AnswerText.Contains("\n# ", StringComparison.Ordinal)
+            || response.AnswerText.StartsWith("# ", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private string BuildFinalPrompt(
+        GeminiSessionKind                      sessionKind,
+        MessageReceivedEvent                   e,
+        IReadOnlyDictionary<long, string>      memberNames,
+        string                                 prompt,
+        GroupHistoryDraft                      autoHistory,
+        IReadOnlyList<IndexedMedia>            keptHistoryImages,
+        int                                    promptImageCount,
+        IReadOnlyList<GeminiIncomingAttachment> rawAttachments)
+    {
+        string attachmentNote = BuildAttachmentNote(rawAttachments);
+        string enrichedPrompt = attachmentNote.Length == 0
+            ? prompt
+            : prompt.Length == 0
+                ? attachmentNote
+                : $"{prompt}\n\n{attachmentNote}";
+
         if (sessionKind != GeminiSessionKind.GroupShared)
-            return prompt;
+            return enrichedPrompt;
 
         long senderId = (long)e.Message.SenderId;
         string displayName = !string.IsNullOrWhiteSpace(e.Member.Card)
@@ -515,9 +705,9 @@ public sealed class GeminiMessageHandler
             ? string.Create(CultureInfo.InvariantCulture, $"{displayName}(QQ:{senderId})")
             : string.Create(CultureInfo.InvariantCulture, $"QQ:{senderId}");
 
-        string currentSection = prompt.Length > 0
-            ? $"[当前发言 | {speaker}]\n{prompt}"
-            : $"[当前发言 | {speaker}]\n（仅附带图片）";
+        string currentSection = enrichedPrompt.Length > 0
+            ? $"[当前发言 | {speaker}]\n{enrichedPrompt}"
+            : $"[当前发言 | {speaker}]\n（仅附带媒体）";
 
         if (autoHistory.Messages.Count == 0)
             return currentSection;
@@ -531,6 +721,29 @@ public sealed class GeminiMessageHandler
         return $"[近期群聊记录（共 {autoHistory.Messages.Count} 条，按时间升序）]{imageHint}\n{historyTimeline}\n\n{currentSection}";
     }
 
+    private static string BuildAttachmentNote(IReadOnlyList<GeminiIncomingAttachment> attachments)
+    {
+        if (attachments.Count == 0)
+            return string.Empty;
+
+        // 仅当包含非原生文件或沙箱可处理的语音/视频/文件/动图时给出轻量路径提示。
+        bool hasInteresting = attachments.Any(a => !a.IsNativeMedia || !a.MediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) || a.FileName.EndsWith(".gif", StringComparison.OrdinalIgnoreCase));
+        if (!hasInteresting)
+            return string.Empty;
+
+        StringBuilder sb = new();
+        sb.Append("[本轮附带文件（进入沙箱后自动挂载于 /inbox/）：");
+        for (int i = 0; i < attachments.Count; i++)
+        {
+            if (i > 0) sb.Append("；");
+            GeminiIncomingAttachment att = attachments[i];
+            sb.Append(CultureInfo.InvariantCulture, $"/inbox/{att.FileName} ({att.MediaType}, {att.RawBytes.Length}B{(att.IsNativeMedia ? ", 已直传模型" : ", 需在沙箱中读取")})");
+        }
+
+        sb.Append(']');
+        return sb.ToString();
+    }
+
     private ChatArchiveCursor? ResolveNextWatermark(
         GeminiSessionKind  sessionKind,
         ChatArchiveCursor? previousWatermark,
@@ -541,7 +754,6 @@ public sealed class GeminiMessageHandler
         if (fetchedLatestCursor is not null) return fetchedLatestCursor;
         if (previousWatermark is not null) return previousWatermark;
 
-        // 首次触发时群聊尚无更早归档记录：以当前触发时间建立起点水位线，避免后续轮次倒拉更早记录。
         DateTimeOffset triggerUtc = triggerMessageTime == default
             ? _time.GetUtcNow()
             : new DateTimeOffset(triggerMessageTime).ToUniversalTime();
@@ -566,7 +778,6 @@ public sealed class GeminiMessageHandler
             _                               => $"好友私聊 {(long)userId}"
         };
 
-    // 本轮未产生回复：释放会话与冷却占用，不计入轮数也不开始冷却。
     private void ReleaseTurn(GeminiTurnLease lease, CooldownTicket ticket, bool invalidateContext = false)
     {
         _conversations.AbortTurn(lease, invalidateContext);
@@ -679,17 +890,13 @@ public sealed class GeminiMessageHandler
 
     private static readonly IReadOnlyDictionary<long, string> EmptyMemberNames = new Dictionary<long, string>();
 
-    /// <summary>
-    /// 负责在等待超过阈值时向聊天发送一次进度提示，并通过原子状态与任务等待确保提示绝不会在最终回复或错误回复之后发出。
-    /// </summary>
     private sealed class SlowReplyNoticeGuard : IDisposable
     {
         public static SlowReplyNoticeGuard Inactive { get; } = new(cts: null);
 
         private readonly CancellationTokenSource? _cts;
         private          Task                     _task = Task.CompletedTask;
-        // 0 = 未触发，1 = 正在/已发提示，2 = 已结束（禁止再发提示）。
-        private int _state;
+        private          int                      _state;
 
         private SlowReplyNoticeGuard(CancellationTokenSource? cts) => _cts = cts;
 

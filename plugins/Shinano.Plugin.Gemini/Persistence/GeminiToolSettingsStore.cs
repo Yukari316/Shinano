@@ -10,6 +10,16 @@ namespace Shinano.Plugin.Gemini.Persistence;
 /// </summary>
 public sealed class GeminiToolSettingsStore
 {
+    // 由 Gemini 自身专用设置卡片独立托管开关的内置工具：未显式禁用时默认随对应功能卡片开关生效。
+    private static readonly HashSet<string> BuiltInCardManagedTools = new(StringComparer.Ordinal)
+    {
+        "gemini_sandbox_exec",
+        "gemini_sandbox_files",
+        "gemini_send_message",
+        "gemini_tts_synthesize",
+        "gemini_tts_clone"
+    };
+
     private readonly IPluginInitializationContext     _context;
     private readonly ILogger<GeminiToolSettingsStore> _logger;
     private readonly SemaphoreSlim                    _saving      = new(1, 1);
@@ -57,15 +67,15 @@ public sealed class GeminiToolSettingsStore
 
     /// <summary>
     /// 判断某个工具按当前配置是否处于启用状态：有显式记录时以记录为准；
-    /// 否则只读工具默认启用，有副作用工具默认禁用。
+    /// 否则只读工具与由 Gemini 专用面板独立托管开关的内置工具默认启用，其他有副作用工具默认禁用。
     /// </summary>
     public bool IsToolEnabled(string toolName, bool isReadOnly)
     {
         lock (_sync)
         {
-            return _preferences.TryGetValue(toolName, out bool explicitEnabled)
-                ? explicitEnabled
-                : isReadOnly;
+            if (_preferences.TryGetValue(toolName, out bool explicitEnabled))
+                return explicitEnabled;
+            return isReadOnly || BuiltInCardManagedTools.Contains(toolName);
         }
     }
 

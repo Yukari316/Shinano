@@ -1,28 +1,52 @@
 using Microsoft.Extensions.Logging;
 using Shinano.Framework.Plugins;
 using Shinano.Plugin.Gemini.Api;
+using Shinano.Plugin.Gemini.Media;
+using Shinano.Plugin.Gemini.Persistence;
+using Shinano.Plugin.Gemini.Sandbox;
 
 namespace Shinano.Plugin.Gemini.Chat;
 
 /// <summary>
 /// Gemini Interactions API 工具调用循环执行器：在共享总超时预算内处理 <c>requires_action</c> 多步循环
-/// （含同一步多个并行 <c>function_call</c>），为单工具施加 30 秒独立超时与异常隔离，对回传的多模态图片做 14 MiB 压缩预算控制，
+/// （含同一步多个并行 <c>function_call</c>），对普通工具施加 30 秒独立超时、对沙箱执行工具使用面板可配超时（默认 120 秒），
+/// 优先经 Gemini Files API 上传工具返回的多模态结果（图片、音频、视频、PDF）并在不可用时回退 14 MiB 压缩预算，
 /// 达到步数上限后强制不带工具收口作答，并按每跳准确累加 token 用量与估算费用。
 /// </summary>
 public sealed class GeminiToolExecutor
 {
-    /// <summary>单个 Agent 工具执行的默认超时秒数。</summary>
+    /// <summary>普通 Agent 工具执行的默认超时秒数。</summary>
     public const int PER_TOOL_TIMEOUT_SECONDS = 30;
+
+    /// <summary>沙箱执行工具的默认超时秒数（无配置存储时使用）。</summary>
+    public const int DEFAULT_SANDBOX_TIMEOUT_SECONDS = 120;
 
     private const string MAX_STEPS_WRAP_UP_NOTE =
         "\n\n[系统提示] 已达到本轮工具调用次数上限，请直接基于已有信息给出最终回答，不要再请求调用工具。";
 
     private readonly GeminiApiClient             _api;
+    private readonly GeminiFilesClient?          _filesClient;
+    private readonly GeminiSandboxSettingsStore? _sandboxSettings;
     private readonly TimeProvider                _time;
     private readonly ILogger<GeminiToolExecutor> _logger;
 
-    /// <summary>创建工具循环执行器。</summary>
-    public GeminiToolExecutor(GeminiApiClient api, TimeProvider time, ILogger<GeminiToolExecutor> logger)
+    /// <summary>创建完整依赖的工具循环执行器。</summary>
+    public GeminiToolExecutor(
+        GeminiApiClient             api,
+        GeminiFilesClient           filesClient,
+        GeminiSandboxSettingsStore  sandboxSettings,
+        TimeProvider                time,
+        ILogger<GeminiToolExecutor> logger)
+    {
+        _api             = api;
+        _filesClient     = filesClient;
+        _sandboxSettings = sandboxSettings;
+        _time            = time;
+        _logger          = logger;
+    }
+
+    /// <summary>创建仅含基础依赖的工具循环执行器（兼容现有单元测试）。</summary>
+    internal GeminiToolExecutor(GeminiApiClient api, TimeProvider time, ILogger<GeminiToolExecutor> logger)
     {
         _api    = api;
         _time   = time;
@@ -35,9 +59,10 @@ public sealed class GeminiToolExecutor
         IReadOnlyList<RegisteredAgentTool> activeTools,
         AgentToolInvocationContext         invocationContext,
         int                                maxToolSteps,
-        CancellationToken                  cancellationToken)
+        CancellationToken                  cancellationToken,
+        GeminiSessionKey?                  sessionKey = null)
     {
-        int clampedMaxSteps = Math.Clamp(maxToolSteps, 1, 20);
+        int clampedMaxSteps = Math.Clamp(maxToolSteps, 1, 40);
         int totalTimeoutSeconds = Math.Clamp(
             initialRequest.TimeoutSeconds,
             GeminiApiClient.MIN_TOTAL_TIMEOUT_SEC,
@@ -84,7 +109,6 @@ public sealed class GeminiToolExecutor
             }
             catch (GeminiApiException exception)
             {
-                // 若此前已有成功的中间跳，把已消耗的 token 与费用保留到外层统计。
                 totalUsage = GeminiUsageMetadata.Combine(totalUsage, exception.Usage);
                 totalCostUsd += GeminiPricing.EstimateCostUsd(initialRequest.Model, exception.Usage, billingDate);
                 throw new GeminiTurnExecutionException(exception, totalUsage, totalCostUsd);
@@ -140,6 +164,8 @@ public sealed class GeminiToolExecutor
                 hopResponse.FunctionCalls,
                 toolMap,
                 invocationContext,
+                initialRequest,
+                sessionKey,
                 deadline,
                 cancellationToken);
 
@@ -153,6 +179,7 @@ public sealed class GeminiToolExecutor
                     Name    = last.Name,
                     Text    = last.Text + MAX_STEPS_WRAP_UP_NOTE,
                     Images  = last.Images,
+                    Media   = last.Media,
                     IsError = last.IsError
                 };
             }
@@ -170,38 +197,79 @@ public sealed class GeminiToolExecutor
         IReadOnlyList<GeminiFunctionCall>        calls,
         Dictionary<string, RegisteredAgentTool>  toolMap,
         AgentToolInvocationContext               invocationContext,
+        GeminiGenerateRequest                    requestContext,
+        GeminiSessionKey?                        sessionKey,
         DateTimeOffset                           deadline,
         CancellationToken                        cancellationToken)
     {
         List<RawToolExecution> executed = new(calls.Count);
         foreach (GeminiFunctionCall call in calls)
-        {
             executed.Add(await ExecuteSingleCallAsync(call, toolMap, invocationContext, deadline, cancellationToken));
-        }
 
-        // 将本步所有工具返回的图片统一纳入单次请求 14 MiB 体积预算，超限时渐进缩放或按最旧舍弃。
-        List<IndexedMedia> allImages = [];
-        List<(int ExecIndex, int Key)> imageOwners = [];
+        List<GeminiMediaPart>[] groupedUriMedia = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart>())];
+        List<GeminiMediaPart>[] groupedInlineNonImage = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart>())];
+        List<IndexedMedia> inlineImages = [];
+        List<(int ExecIndex, int Key)> inlineImageOwners = [];
+        long inlineNonImageBytes = 0;
+
         for (int execIndex = 0; execIndex < executed.Count; execIndex++)
         {
+            List<GeminiMediaPart> candidates = [];
             foreach (AgentToolImage image in executed[execIndex].Images)
             {
-                GeminiMediaPart? normalized = GeminiImageCompressor.NormalizeImage(image.Data, image.MediaType);
-                if (normalized is null) continue;
+                if (GeminiImageCompressor.NormalizeImage(image.Data, image.MediaType) is { } normalized)
+                    candidates.Add(normalized);
+            }
 
-                int key = allImages.Count;
-                allImages.Add(
-                    new IndexedMedia
-                    {
-                        Key   = key,
-                        Media = normalized
-                    });
-                imageOwners.Add((execIndex, key));
+            foreach (AgentToolMedia media in executed[execIndex].Media)
+            {
+                if (GeminiSilkDecoder.TryNormalizeNativeMedia(media.Data, media.MediaType, media.FileName) is { } normalized)
+                    candidates.Add(normalized);
+            }
+
+            foreach (GeminiMediaPart candidate in candidates)
+            {
+                GeminiMediaPart? prepared = candidate;
+                if (_filesClient is not null && sessionKey is { } key)
+                {
+                    prepared = await _filesClient.UploadOrFallbackAsync(
+                        key,
+                        requestContext.BaseUrl,
+                        requestContext.ProxyUrl,
+                        requestContext.ApiKey,
+                        candidate,
+                        cancellationToken);
+                }
+
+                if (prepared is null)
+                    continue;
+
+                if (!string.IsNullOrWhiteSpace(prepared.FileUri))
+                {
+                    groupedUriMedia[execIndex].Add(prepared);
+                }
+                else if (prepared.Kind == GeminiMediaKind.Image)
+                {
+                    int idxKey = inlineImages.Count;
+                    inlineImages.Add(
+                        new IndexedMedia
+                        {
+                            Key   = idxKey,
+                            Media = prepared
+                        });
+                    inlineImageOwners.Add((execIndex, idxKey));
+                }
+                else if (inlineNonImageBytes + prepared.Data.Length <= GeminiApiClient.MAX_INLINE_MEDIA_BYTES)
+                {
+                    inlineNonImageBytes += prepared.Data.Length;
+                    groupedInlineNonImage[execIndex].Add(prepared);
+                }
             }
         }
 
-        GeminiImageBudgetResult budgeted = allImages.Count > 0
-            ? GeminiImageCompressor.FitHistoryOnlyWithinBudget(allImages, GeminiApiClient.MAX_INLINE_MEDIA_BYTES)
+        long remainingImageBudget = Math.Max(0, GeminiApiClient.MAX_INLINE_MEDIA_BYTES - inlineNonImageBytes);
+        GeminiImageBudgetResult budgeted = inlineImages.Count > 0 && remainingImageBudget > 0
+            ? GeminiImageCompressor.FitHistoryOnlyWithinBudget(inlineImages, remainingImageBudget)
             : new GeminiImageBudgetResult
             {
                 PromptImages         = [],
@@ -212,7 +280,7 @@ public sealed class GeminiToolExecutor
 
         Dictionary<int, GeminiMediaPart> keptByKey = budgeted.KeptHistoryImages.ToDictionary(item => item.Key, item => item.Media);
         List<GeminiMediaPart>[] groupedImages = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart>())];
-        foreach ((int execIndex, int key) in imageOwners)
+        foreach ((int execIndex, int key) in inlineImageOwners)
         {
             if (keptByKey.TryGetValue(key, out GeminiMediaPart? kept))
                 groupedImages[execIndex].Add(kept);
@@ -222,6 +290,7 @@ public sealed class GeminiToolExecutor
         for (int i = 0; i < executed.Count; i++)
         {
             RawToolExecution item = executed[i];
+            List<GeminiMediaPart> extraMedia = [.. groupedUriMedia[i], .. groupedInlineNonImage[i]];
             parts.Add(
                 new GeminiFunctionResultPart
                 {
@@ -229,6 +298,7 @@ public sealed class GeminiToolExecutor
                     Name    = item.Name,
                     Text    = item.Text,
                     Images  = groupedImages[i],
+                    Media   = extraMedia,
                     IsError = item.IsError
                 });
         }
@@ -252,6 +322,7 @@ public sealed class GeminiToolExecutor
                 Name    = call.Name,
                 Text    = $"工具 {call.Name} 不存在或未启用，无法调用。",
                 Images  = [],
+                Media   = [],
                 IsError = true
             };
         }
@@ -266,13 +337,15 @@ public sealed class GeminiToolExecutor
                 Name    = call.Name,
                 Text    = "整轮对话已接近总超时，跳过本次工具执行。",
                 Images  = [],
+                Media   = [],
                 IsError = true
             };
         }
 
-        TimeSpan toolBudget = remaining < TimeSpan.FromSeconds(PER_TOOL_TIMEOUT_SECONDS)
+        int perToolTimeoutSec = ResolvePerToolTimeoutSeconds(call.Name);
+        TimeSpan toolBudget = remaining < TimeSpan.FromSeconds(perToolTimeoutSec)
             ? remaining
-            : TimeSpan.FromSeconds(PER_TOOL_TIMEOUT_SECONDS);
+            : TimeSpan.FromSeconds(perToolTimeoutSec);
         using CancellationTokenSource toolCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         toolCts.CancelAfter(toolBudget);
 
@@ -281,13 +354,14 @@ public sealed class GeminiToolExecutor
             AgentToolResult result = await registered.Definition.ExecuteAsync(invocationContext, call.Arguments, toolCts.Token);
             TimeSpan elapsed = _time.GetUtcNow() - toolStart;
             _logger.LogInformation(
-                "Gemini 工具调用完成：tool={ToolName}（插件 {PluginId}），call_id={CallId}，结果={Outcome}，文本 {TextLength} 字，图片 {ImageCount} 张，耗时 {ElapsedMs} ms",
+                "Gemini 工具调用完成：tool={ToolName}（插件 {PluginId}），call_id={CallId}，结果={Outcome}，文本 {TextLength} 字，图片 {ImageCount} 张，媒体 {MediaCount} 项，耗时 {ElapsedMs} ms",
                 call.Name,
                 registered.PluginId,
                 call.CallId,
                 result.IsError ? "失败" : "成功",
                 result.Text.Length,
                 result.Images.Count,
+                result.Media.Count,
                 (long)elapsed.TotalMilliseconds);
             return new RawToolExecution
             {
@@ -295,6 +369,7 @@ public sealed class GeminiToolExecutor
                 Name    = call.Name,
                 Text    = result.Text,
                 Images  = result.Images,
+                Media   = result.Media,
                 IsError = result.IsError
             };
         }
@@ -313,6 +388,7 @@ public sealed class GeminiToolExecutor
                 Name    = call.Name,
                 Text    = $"工具 {call.Name} 执行超时，请改用其他方式或直接根据已有信息回答。",
                 Images  = [],
+                Media   = [],
                 IsError = true
             };
         }
@@ -332,9 +408,27 @@ public sealed class GeminiToolExecutor
                 Name    = call.Name,
                 Text    = $"工具 {call.Name} 执行失败，请根据已有信息直接回答。",
                 Images  = [],
+                Media   = [],
                 IsError = true
             };
         }
+    }
+
+    private int ResolvePerToolTimeoutSeconds(string toolName)
+    {
+        if (string.Equals(toolName, GeminiSandboxTools.TOOL_SANDBOX_EXEC, StringComparison.Ordinal))
+        {
+            int configured = _sandboxSettings?.Current.ExecTimeoutSeconds ?? DEFAULT_SANDBOX_TIMEOUT_SECONDS;
+            return Math.Clamp(configured, 10, 600);
+        }
+
+        if (string.Equals(toolName, GeminiSpeechClient.TOOL_TTS_SYNTHESIZE, StringComparison.Ordinal)
+            || string.Equals(toolName, GeminiSpeechClient.TOOL_TTS_CLONE, StringComparison.Ordinal))
+        {
+            return 90;
+        }
+
+        return PER_TOOL_TIMEOUT_SECONDS;
     }
 
     private static GeminiGenerateRequest CloneWith(
@@ -354,6 +448,7 @@ public sealed class GeminiToolExecutor
             PreviousInteractionId = previousInteractionId,
             Prompt                = functionResults.Count > 0 ? string.Empty : source.Prompt,
             Images                = functionResults.Count > 0 ? [] : source.Images,
+            Media                 = functionResults.Count > 0 ? [] : source.Media,
             FunctionTools         = functionTools,
             FunctionResults       = functionResults,
             IncludeThoughts       = source.IncludeThoughts,
@@ -369,6 +464,7 @@ public sealed class GeminiToolExecutor
         public required string                         Name    { get; init; }
         public required string                         Text    { get; init; }
         public required IReadOnlyList<AgentToolImage>  Images  { get; init; }
+        public required IReadOnlyList<AgentToolMedia>  Media   { get; init; }
         public required bool                           IsError { get; init; }
     }
 }

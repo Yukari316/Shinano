@@ -545,17 +545,38 @@ public sealed class GeminiGroupHistoryReader
 
                 case "audio":
                     int audioDuration = (int)GetInt64(segment, "d");
-                    tokens.Add(LineToken.Literal(audioDuration > 0 ? $"[语音 {audioDuration}s]" : "[语音]"));
+                    long? audioMediaId = TryGetInt64(segment, "m");
+                    string audioBase = audioDuration > 0 ? $"语音 {audioDuration}s" : "语音";
+                    tokens.Add(
+                        LineToken.Literal(
+                            audioMediaId is > 0
+                                ? string.Create(CultureInfo.InvariantCulture, $"[{audioBase} | media:{audioMediaId.Value}]")
+                                : $"[{audioBase}]"));
                     break;
 
                 case "video":
                     int videoDuration = (int)GetInt64(segment, "d");
-                    tokens.Add(LineToken.Literal(videoDuration > 0 ? $"[视频 {videoDuration}s]" : "[视频]"));
+                    long? videoMediaId = TryGetInt64(segment, "m");
+                    string videoBase = videoDuration > 0 ? $"视频 {videoDuration}s" : "视频";
+                    tokens.Add(
+                        LineToken.Literal(
+                            videoMediaId is > 0
+                                ? string.Create(CultureInfo.InvariantCulture, $"[{videoBase} | media:{videoMediaId.Value}]")
+                                : $"[{videoBase}]"));
                     break;
 
                 case "file":
                     string fileName = GetString(segment, "n");
-                    tokens.Add(LineToken.Literal(fileName.Length > 0 ? $"[文件:{fileName}]" : "[文件]"));
+                    long fileSize = GetInt64(segment, "z");
+                    long? fileMediaId = TryGetInt64(segment, "m");
+                    string fileBase = fileName.Length > 0 ? $"文件:{fileName}" : "文件";
+                    if (fileSize > 0)
+                        fileBase = $"{fileBase} {FormatCompactSize(fileSize)}";
+                    tokens.Add(
+                        LineToken.Literal(
+                            fileMediaId is > 0
+                                ? string.Create(CultureInfo.InvariantCulture, $"[{fileBase} | media:{fileMediaId.Value}]")
+                                : $"[{fileBase}]"));
                     break;
 
                 case "fwd":
@@ -588,9 +609,12 @@ public sealed class GeminiGroupHistoryReader
         bool            allowMediaSlots)
     {
         string cleanSummary = summary.Trim().Trim('[', ']');
-        string fallback = isSticker
-            ? (cleanSummary.Length > 0 ? $"[表情:{cleanSummary}]" : "[表情]")
-            : (cleanSummary.Length > 0 ? $"[图片:{cleanSummary}]" : "[图片]");
+        string baseLabel = isSticker
+            ? (cleanSummary.Length > 0 ? $"表情:{cleanSummary}" : "表情")
+            : (cleanSummary.Length > 0 ? $"图片:{cleanSummary}" : "图片");
+        string fallback = mediaId is > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"[{baseLabel} | media:{mediaId.Value}]")
+            : $"[{baseLabel}]";
 
         if (!allowMediaSlots || mediaId is null or <= 0)
         {
@@ -669,6 +693,15 @@ public sealed class GeminiGroupHistoryReader
     {
         string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Trim();
         return normalized.Length > MAX_TEXT_ITEM_CHARS ? normalized[..MAX_TEXT_ITEM_CHARS] + "…" : normalized;
+    }
+
+    private static string FormatCompactSize(long bytes)
+    {
+        if (bytes >= 1024L * 1024)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0):0.#}MB");
+        if (bytes >= 1024L)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / 1024.0:0.#}KB");
+        return string.Create(CultureInfo.InvariantCulture, $"{bytes}B");
     }
 
     private static string GetString(JsonElement element, string property) =>
