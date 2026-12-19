@@ -2,7 +2,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 using Shinano.Framework.Plugins;
 using Shinano.Plugin.Gemini.Api;
+using Shinano.Plugin.Gemini.Media;
 using Shinano.Plugin.Gemini.Persistence;
+using Shinano.Plugin.Gemini.Sandbox;
 
 namespace Shinano.Plugin.Gemini.Panel;
 
@@ -12,8 +14,13 @@ public sealed class GeminiPanelApi
     private readonly GeminiScopeStore              _scope;
     private readonly GeminiModelSettingsStore      _modelSettings;
     private readonly GeminiToolSettingsStore       _toolSettings;
+    private readonly GeminiSandboxSettingsStore    _sandboxSettings;
+    private readonly GeminiSpeechSettingsStore     _speechSettings;
+    private readonly GeminiOutboundSettingsStore   _outboundSettings;
     private readonly GeminiUsageStore              _usage;
     private readonly GeminiApiClient               _api;
+    private readonly NanocellSessionManager        _sandboxManager;
+    private readonly GeminiSpeechClient            _speechClient;
     private readonly IPluginConfig<GeminiConfig>   _config;
     private readonly IPluginSecrets<GeminiSecrets> _secrets;
     private readonly IPluginAgentTools             _agentTools;
@@ -24,22 +31,32 @@ public sealed class GeminiPanelApi
         GeminiScopeStore              scope,
         GeminiModelSettingsStore      modelSettings,
         GeminiToolSettingsStore       toolSettings,
+        GeminiSandboxSettingsStore    sandboxSettings,
+        GeminiSpeechSettingsStore     speechSettings,
+        GeminiOutboundSettingsStore   outboundSettings,
         GeminiUsageStore              usage,
         GeminiApiClient               api,
+        NanocellSessionManager        sandboxManager,
+        GeminiSpeechClient            speechClient,
         IPluginConfig<GeminiConfig>   config,
         IPluginSecrets<GeminiSecrets> secrets,
         IPluginAgentTools             agentTools,
         IBotAccessor                  bot)
     {
-        _scope         = scope;
-        _modelSettings = modelSettings;
-        _toolSettings  = toolSettings;
-        _usage         = usage;
-        _api           = api;
-        _config        = config;
-        _secrets       = secrets;
-        _agentTools    = agentTools;
-        _bot           = bot;
+        _scope            = scope;
+        _modelSettings    = modelSettings;
+        _toolSettings     = toolSettings;
+        _sandboxSettings  = sandboxSettings;
+        _speechSettings   = speechSettings;
+        _outboundSettings = outboundSettings;
+        _usage            = usage;
+        _api              = api;
+        _sandboxManager   = sandboxManager;
+        _speechClient     = speechClient;
+        _config           = config;
+        _secrets          = secrets;
+        _agentTools       = agentTools;
+        _bot              = bot;
     }
 
     /// <summary>登记全部路由。</summary>
@@ -58,5 +75,22 @@ public sealed class GeminiPanelApi
         routes.MapGet("/tools", () => GeminiPanelEndpoints.GetTools(_toolSettings, _agentTools));
         routes.MapPut("/tools/enabled", (GeminiToolCallToggleUpdate update) => GeminiPanelEndpoints.SaveToolCallEnabledAsync(_toolSettings, _agentTools, update));
         routes.MapPut("/tools/item/{name}", (string name, GeminiToolItemUpdate update) => GeminiPanelEndpoints.SaveToolItemAsync(_toolSettings, _agentTools, name, update));
+
+        routes.MapGet("/sandbox", () => GeminiPanelEndpoints.GetSandboxSettings(_sandboxSettings, _sandboxManager));
+        routes.MapPut("/sandbox", (GeminiSandboxSettingsUpdate update) => GeminiPanelEndpoints.SaveSandboxSettingsAsync(_sandboxSettings, _sandboxManager, update));
+
+        routes.MapGet("/speech", () => GeminiPanelEndpoints.GetSpeechSettings(_speechSettings));
+        routes.MapPut("/speech", (GeminiSpeechSettingsUpdate update) => GeminiPanelEndpoints.SaveSpeechSettingsAsync(_speechSettings, update));
+        routes.MapPost(
+            "/speech/test",
+            (GeminiSpeechTestRequest? request, CancellationToken cancellationToken) =>
+                GeminiPanelEndpoints.TestSpeechAsync(_speechSettings, _speechClient, request, cancellationToken));
+        routes.MapGet(
+            "/speech/voices",
+            (string? query, string? model, int? offset, int? limit, bool? refresh, string? baseUrl, CancellationToken cancellationToken) =>
+                GeminiPanelEndpoints.SearchSpeechVoicesAsync(_speechSettings, _speechClient, query, model, offset, limit, refresh, baseUrl, cancellationToken));
+
+        routes.MapGet("/outbound", () => GeminiPanelEndpoints.GetOutboundSettings(_outboundSettings));
+        routes.MapPut("/outbound", (GeminiOutboundSettingsView update) => GeminiPanelEndpoints.SaveOutboundSettingsAsync(_outboundSettings, update));
     }
 }

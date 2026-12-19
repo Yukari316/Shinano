@@ -222,3 +222,211 @@ public sealed class GeminiToolItemUpdate
     /// <summary>是否启用该工具。</summary>
     public bool Enabled { get; init; }
 }
+
+/// <summary>沙箱与网络策略面板视图。</summary>
+public sealed class GeminiSandboxSettingsView
+{
+    /// <summary>是否启用沙箱运行时。</summary>
+    public bool Enabled { get; init; }
+
+    /// <summary>全局活跃沙箱并发上限。</summary>
+    public int MaxConcurrentSandboxes { get; init; }
+
+    /// <summary>单沙箱内存上限（MiB）。</summary>
+    public int MemoryLimitMb { get; init; }
+
+    /// <summary>单沙箱 VFS 容量上限（MiB）。</summary>
+    public int VfsQuotaMb { get; init; }
+
+    /// <summary>单次沙箱执行超时秒数。</summary>
+    public int ExecTimeoutSeconds { get; init; }
+
+    /// <summary>是否开启 L3 微虚拟机（预留）。</summary>
+    public bool EnableL3 { get; init; }
+
+    /// <summary>是否允许沙箱访问网络。</summary>
+    public bool AllowNetwork { get; init; }
+
+    /// <summary>是否默认拦截内网与保留网段。</summary>
+    public bool BlockPrivateNetworks { get; init; }
+
+    /// <summary>可选沙箱 HTTP 代理地址。</summary>
+    public string ProxyUrl { get; init; } = string.Empty;
+
+    /// <summary>自定义禁止访问 CIDR 列表。</summary>
+    public string[] DenyCidrs { get; init; } = [];
+
+    /// <summary>自定义显式放行 CIDR 列表。</summary>
+    public string[] AllowCidrs { get; init; } = [];
+
+    /// <summary>自定义禁止访问域名列表。</summary>
+    public string[] DenyDomains { get; init; } = [];
+
+    /// <summary>自定义允许访问域名白名单。</summary>
+    public string[] AllowDomains { get; init; } = [];
+
+    /// <summary>可选原生库覆盖路径。</summary>
+    public string NativeLibraryPath { get; init; } = string.Empty;
+
+    /// <summary>可选 Wasm 资产覆盖目录。</summary>
+    public string WasmAssetsPath { get; init; } = string.Empty;
+
+    /// <summary>原生动态库是否已就绪。</summary>
+    public bool NativeLibraryFound { get; init; }
+
+    /// <summary>L2 Bash Wasm 工具箱是否已就绪。</summary>
+    public bool WasmAssetsFound { get; init; }
+
+    /// <summary>当前活跃沙箱会话数。</summary>
+    public int ActiveSessions { get; init; }
+
+    /// <summary>最近一次初始化失败原因（正常时为 null）。</summary>
+    public string? LastError { get; init; }
+}
+
+/// <summary>保存沙箱与网络策略的请求体。</summary>
+public sealed class GeminiSandboxSettingsUpdate
+{
+    /// <summary>是否启用沙箱运行时。</summary>
+    public bool Enabled { get; init; }
+
+    /// <summary>全局活跃沙箱并发上限。</summary>
+    public int MaxConcurrentSandboxes { get; init; } = 4;
+
+    /// <summary>单沙箱内存上限（MiB）。</summary>
+    public int MemoryLimitMb { get; init; } = 128;
+
+    /// <summary>单沙箱 VFS 容量上限（MiB）。</summary>
+    public int VfsQuotaMb { get; init; } = 128;
+
+    /// <summary>单次沙箱执行超时秒数。</summary>
+    public int ExecTimeoutSeconds { get; init; } = 120;
+
+    /// <summary>是否开启 L3 微虚拟机（预留）。</summary>
+    public bool EnableL3 { get; init; }
+
+    /// <summary>是否允许沙箱访问网络。</summary>
+    public bool AllowNetwork { get; init; } = true;
+
+    /// <summary>是否默认拦截内网与保留网段。</summary>
+    public bool BlockPrivateNetworks { get; init; } = true;
+
+    /// <summary>可选沙箱 HTTP 代理地址。</summary>
+    public string? ProxyUrl { get; init; }
+
+    /// <summary>自定义禁止访问 CIDR 列表。</summary>
+    public string[]? DenyCidrs { get; init; }
+
+    /// <summary>自定义显式放行 CIDR 列表。</summary>
+    public string[]? AllowCidrs { get; init; }
+
+    /// <summary>自定义禁止访问域名列表。</summary>
+    public string[]? DenyDomains { get; init; }
+
+    /// <summary>自定义允许访问域名白名单。</summary>
+    public string[]? AllowDomains { get; init; }
+
+    /// <summary>可选原生库覆盖路径。</summary>
+    public string? NativeLibraryPath { get; init; }
+
+    /// <summary>可选 Wasm 资产覆盖目录。</summary>
+    public string? WasmAssetsPath { get; init; }
+}
+
+/// <summary>GPT-SoVITS 语音合成配置面板视图。</summary>
+public sealed class GeminiSpeechSettingsView
+{
+    /// <summary>是否启用语音合成。</summary>
+    public bool Enabled { get; init; }
+
+    /// <summary>GPT-SoVITS 服务地址。</summary>
+    public string BaseUrl { get; init; } = string.Empty;
+
+    /// <summary>默认音色集合。</summary>
+    public string DefaultModel { get; init; } = "default";
+
+    /// <summary>默认音色 ID。</summary>
+    public string DefaultVoice { get; init; } = string.Empty;
+
+    /// <summary>默认输出音频格式。</summary>
+    public string ResponseFormat { get; init; } = "mp3";
+
+    /// <summary>默认语速倍率。</summary>
+    public double Speed { get; init; } = 1.0;
+
+    /// <summary>单次合成最大字符数。</summary>
+    public int MaxCharacters { get; init; } = 500;
+
+    /// <summary>单次合成超时秒数。</summary>
+    public int TimeoutSeconds { get; init; } = 60;
+
+    /// <summary>是否允许参考音频即时音色克隆。</summary>
+    public bool AllowVoiceClone { get; init; }
+}
+
+/// <summary>保存 GPT-SoVITS 语音合成配置的请求体。</summary>
+public sealed class GeminiSpeechSettingsUpdate
+{
+    /// <summary>是否启用语音合成。</summary>
+    public bool Enabled { get; init; }
+
+    /// <summary>GPT-SoVITS 服务地址。</summary>
+    public string? BaseUrl { get; init; }
+
+    /// <summary>默认音色集合。</summary>
+    public string? DefaultModel { get; init; }
+
+    /// <summary>默认音色 ID。</summary>
+    public string? DefaultVoice { get; init; }
+
+    /// <summary>默认输出音频格式。</summary>
+    public string? ResponseFormat { get; init; }
+
+    /// <summary>默认语速倍率。</summary>
+    public double Speed { get; init; } = 1.0;
+
+    /// <summary>单次合成最大字符数。</summary>
+    public int MaxCharacters { get; init; } = 500;
+
+    /// <summary>单次合成超时秒数。</summary>
+    public int TimeoutSeconds { get; init; } = 60;
+
+    /// <summary>是否允许参考音频即时音色克隆。</summary>
+    public bool AllowVoiceClone { get; init; }
+}
+
+/// <summary>测试 GPT-SoVITS 连接的请求体。</summary>
+public sealed class GeminiSpeechTestRequest
+{
+    /// <summary>可选临时覆盖服务地址；为空时使用已保存地址。</summary>
+    public string? BaseUrl { get; init; }
+}
+
+/// <summary>测试 GPT-SoVITS 连接的结果视图。</summary>
+public sealed class GeminiSpeechTestView
+{
+    /// <summary>是否连接成功。</summary>
+    public bool Healthy { get; init; }
+
+    /// <summary>结果摘要。</summary>
+    public string Message { get; init; } = string.Empty;
+
+    /// <summary>服务端返回详情。</summary>
+    public string Detail { get; init; } = string.Empty;
+}
+
+/// <summary>富媒体出站配额视图与保存请求体。</summary>
+public sealed class GeminiOutboundSettingsView
+{
+    /// <summary>单轮最大消息条数。</summary>
+    public int MaxMessagesPerTurn { get; init; } = 5;
+
+    /// <summary>单轮最大文件个数。</summary>
+    public int MaxFilesPerTurn { get; init; } = 3;
+
+    /// <summary>单文件最大体积（MiB）。</summary>
+    public int MaxFileSizeMb { get; init; } = 50;
+
+    /// <summary>纯短文本自动普通消息发送阈值（0 表示全部长文卡片）。</summary>
+    public int ShortPlainTextThreshold { get; init; }
+}

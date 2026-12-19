@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Http;
 using Shinano.Framework.Plugins;
 using Shinano.Plugin.Gemini.Api;
+using Shinano.Plugin.Gemini.Media;
 using Shinano.Plugin.Gemini.Persistence;
+using Shinano.Plugin.Gemini.Sandbox;
 using Sora.Entities.Info;
 
 namespace Shinano.Plugin.Gemini.Panel;
@@ -298,6 +300,259 @@ internal static class GeminiPanelEndpoints
             EnabledTools    = enabled,
             AvailableToAdd  = availableToAdd
         };
+    }
+
+    /// <summary>读取当前沙箱与网络策略配置及运行就绪状态。</summary>
+    internal static IResult GetSandboxSettings(GeminiSandboxSettingsStore store, NanocellSessionManager manager) =>
+        Results.Ok(BuildSandboxView(store.Current, manager.ProbeAvailability()));
+
+    /// <summary>校验并保存沙箱与网络策略配置，立即生效并热更新活跃沙箱。</summary>
+    internal static async Task<IResult> SaveSandboxSettingsAsync(
+        GeminiSandboxSettingsStore  store,
+        NanocellSessionManager      manager,
+        GeminiSandboxSettingsUpdate update)
+    {
+        if (!TryNormalizeCidrs(update.DenyCidrs, out string[] denyCidrs, out string cidrError))
+            return Results.BadRequest(new { error = cidrError });
+        if (!TryNormalizeCidrs(update.AllowCidrs, out string[] allowCidrs, out cidrError))
+            return Results.BadRequest(new { error = cidrError });
+        if (!TryNormalizeDomains(update.DenyDomains, out string[] denyDomains, out string domainError))
+            return Results.BadRequest(new { error = domainError });
+        if (!TryNormalizeDomains(update.AllowDomains, out string[] allowDomains, out domainError))
+            return Results.BadRequest(new { error = domainError });
+
+        string proxy = (update.ProxyUrl ?? string.Empty).Trim();
+        if (proxy.Length > 0 && (!Uri.TryCreate(proxy, UriKind.Absolute, out Uri? proxyUri) || proxyUri.Scheme is not ("http" or "https")))
+            return Results.BadRequest(new { error = "沙箱代理地址必须是有效的 http:// 或 https:// URL" });
+
+        await store.SaveAsync(
+            new GeminiSandboxSettingsRecord
+            {
+                Id                     = GeminiSandboxSettingsRecord.SINGLETON_ID,
+                Enabled                = update.Enabled,
+                MaxConcurrentSandboxes = update.MaxConcurrentSandboxes,
+                MemoryLimitMb          = update.MemoryLimitMb,
+                VfsQuotaMb             = update.VfsQuotaMb,
+                ExecTimeoutSeconds     = update.ExecTimeoutSeconds,
+                EnableL3               = update.EnableL3,
+                AllowNetwork           = update.AllowNetwork,
+                BlockPrivateNetworks   = update.BlockPrivateNetworks,
+                ProxyUrl               = proxy,
+                DenyCidrsJson          = GeminiSandboxSettingsRecord.SerializeList(denyCidrs),
+                AllowCidrsJson         = GeminiSandboxSettingsRecord.SerializeList(allowCidrs),
+                DenyDomainsJson        = GeminiSandboxSettingsRecord.SerializeList(denyDomains),
+                AllowDomainsJson       = GeminiSandboxSettingsRecord.SerializeList(allowDomains),
+                NativeLibraryPath      = (update.NativeLibraryPath ?? string.Empty).Trim(),
+                WasmAssetsPath         = (update.WasmAssetsPath ?? string.Empty).Trim()
+            });
+
+        return Results.Ok(BuildSandboxView(store.Current, manager.ProbeAvailability()));
+    }
+
+    /// <summary>读取当前 GPT-SoVITS 语音合成配置。</summary>
+    internal static IResult GetSpeechSettings(GeminiSpeechSettingsStore store) =>
+        Results.Ok(BuildSpeechView(store.Current));
+
+    /// <summary>校验并保存 GPT-SoVITS 语音合成配置。</summary>
+    internal static async Task<IResult> SaveSpeechSettingsAsync(
+        GeminiSpeechSettingsStore  store,
+        GeminiSpeechSettingsUpdate update)
+    {
+        string baseUrl = (update.BaseUrl ?? string.Empty).Trim().TrimEnd('/');
+        if (baseUrl.Length > 0 && (!Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? uri) || uri.Scheme is not ("http" or "https")))
+            return Results.BadRequest(new { error = "GPT-SoVITS 服务地址必须是有效的 http:// 或 https:// URL" });
+
+        await store.SaveAsync(
+            new GeminiSpeechSettingsRecord
+            {
+                Id              = GeminiSpeechSettingsRecord.SINGLETON_ID,
+                Enabled         = update.Enabled,
+                BaseUrl         = baseUrl,
+                DefaultModel    = update.DefaultModel,
+                DefaultVoice    = update.DefaultVoice,
+                ResponseFormat  = update.ResponseFormat,
+                Speed           = update.Speed,
+                MaxCharacters   = update.MaxCharacters,
+                TimeoutSeconds  = update.TimeoutSeconds,
+                AllowVoiceClone = update.AllowVoiceClone
+            });
+
+        return Results.Ok(BuildSpeechView(store.Current));
+    }
+
+    /// <summary>测试 GPT-SoVITS 服务端连通性。</summary>
+    internal static async Task<IResult> TestSpeechAsync(
+        GeminiSpeechSettingsStore store,
+        GeminiSpeechClient        client,
+        GeminiSpeechTestRequest?  request,
+        CancellationToken         cancellationToken)
+    {
+        string baseUrl = !string.IsNullOrWhiteSpace(request?.BaseUrl)
+            ? request.BaseUrl.Trim()
+            : store.Current.BaseUrl ?? string.Empty;
+        SpeechHealthResult res = await client.CheckHealthAsync(baseUrl, store.Current.TimeoutSeconds, cancellationToken);
+        return Results.Ok(
+            new GeminiSpeechTestView
+            {
+                Healthy = res.Healthy,
+                Message = res.Message,
+                Detail  = res.Detail
+            });
+    }
+
+    /// <summary>按关键字与集合分页检索 GPT-SoVITS 音色列表（供面板带搜索音色对话框使用）。</summary>
+    internal static async Task<IResult> SearchSpeechVoicesAsync(
+        GeminiSpeechSettingsStore store,
+        GeminiSpeechClient        client,
+        string?                   query,
+        string?                   model,
+        int?                      offset,
+        int?                      limit,
+        bool?                     refresh,
+        string?                   baseUrl,
+        CancellationToken         cancellationToken)
+    {
+        string targetUrl = !string.IsNullOrWhiteSpace(baseUrl)
+            ? baseUrl.Trim()
+            : store.Current.BaseUrl ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(targetUrl))
+            return Results.BadRequest(new { error = "请先填写 GPT-SoVITS 服务地址" });
+
+        try
+        {
+            SpeechVoicesPage page = await client.SearchVoicesAsync(
+                targetUrl,
+                query,
+                model,
+                offset ?? 0,
+                limit ?? 30,
+                store.Current.TimeoutSeconds,
+                refresh ?? false,
+                cancellationToken);
+            return Results.Ok(page);
+        }
+        catch (Exception exception)
+        {
+            return Results.Json(new { error = $"拉取音色列表失败：{exception.Message}" }, statusCode: StatusCodes.Status502BadGateway);
+        }
+    }
+
+    /// <summary>读取当前富媒体出站配额配置。</summary>
+    internal static IResult GetOutboundSettings(GeminiOutboundSettingsStore store) =>
+        Results.Ok(BuildOutboundView(store.Current));
+
+    /// <summary>保存富媒体出站配额配置。</summary>
+    internal static async Task<IResult> SaveOutboundSettingsAsync(
+        GeminiOutboundSettingsStore store,
+        GeminiOutboundSettingsView  update)
+    {
+        await store.SaveAsync(
+            new GeminiOutboundSettingsRecord
+            {
+                Id                      = GeminiOutboundSettingsRecord.SINGLETON_ID,
+                MaxMessagesPerTurn      = update.MaxMessagesPerTurn,
+                MaxFilesPerTurn         = update.MaxFilesPerTurn,
+                MaxFileSizeMb           = update.MaxFileSizeMb,
+                ShortPlainTextThreshold = update.ShortPlainTextThreshold
+            });
+        return Results.Ok(BuildOutboundView(store.Current));
+    }
+
+    private static GeminiSandboxSettingsView BuildSandboxView(GeminiSandboxSettingsRecord r, SandboxAvailabilityStatus status) =>
+        new()
+        {
+            Enabled                = r.Enabled,
+            MaxConcurrentSandboxes = r.MaxConcurrentSandboxes,
+            MemoryLimitMb          = r.MemoryLimitMb,
+            VfsQuotaMb             = r.VfsQuotaMb,
+            ExecTimeoutSeconds     = r.ExecTimeoutSeconds,
+            EnableL3               = r.EnableL3,
+            AllowNetwork           = r.AllowNetwork,
+            BlockPrivateNetworks   = r.BlockPrivateNetworks,
+            ProxyUrl               = r.ProxyUrl ?? string.Empty,
+            DenyCidrs              = r.GetDenyCidrs(),
+            AllowCidrs             = r.GetAllowCidrs(),
+            DenyDomains            = r.GetDenyDomains(),
+            AllowDomains           = r.GetAllowDomains(),
+            NativeLibraryPath      = r.NativeLibraryPath ?? string.Empty,
+            WasmAssetsPath         = r.WasmAssetsPath ?? string.Empty,
+            NativeLibraryFound     = status.NativeLibraryFound,
+            WasmAssetsFound        = status.WasmAssetsFound,
+            ActiveSessions         = status.ActiveSessions,
+            LastError              = status.LastError
+        };
+
+    private static GeminiSpeechSettingsView BuildSpeechView(GeminiSpeechSettingsRecord r) =>
+        new()
+        {
+            Enabled         = r.Enabled,
+            BaseUrl         = r.BaseUrl ?? string.Empty,
+            DefaultModel    = string.IsNullOrWhiteSpace(r.DefaultModel) ? "default" : r.DefaultModel,
+            DefaultVoice    = r.DefaultVoice ?? string.Empty,
+            ResponseFormat  = string.IsNullOrWhiteSpace(r.ResponseFormat) ? "mp3" : r.ResponseFormat,
+            Speed           = r.Speed,
+            MaxCharacters   = r.MaxCharacters,
+            TimeoutSeconds  = r.TimeoutSeconds,
+            AllowVoiceClone = r.AllowVoiceClone
+        };
+
+    private static GeminiOutboundSettingsView BuildOutboundView(GeminiOutboundSettingsRecord r) =>
+        new()
+        {
+            MaxMessagesPerTurn      = r.MaxMessagesPerTurn,
+            MaxFilesPerTurn         = r.MaxFilesPerTurn,
+            MaxFileSizeMb           = r.MaxFileSizeMb,
+            ShortPlainTextThreshold = r.ShortPlainTextThreshold
+        };
+
+    private static bool TryNormalizeCidrs(string[]? rawList, out string[] normalized, out string error)
+    {
+        List<string> items = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        if (rawList is not null)
+        {
+            foreach (string raw in rawList)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (!GeminiSandboxSettingsStore.TryValidateCidr(raw, out string clean, out error))
+                {
+                    normalized = [];
+                    return false;
+                }
+
+                if (seen.Add(clean))
+                    items.Add(clean);
+            }
+        }
+
+        normalized = [.. items];
+        error      = string.Empty;
+        return true;
+    }
+
+    private static bool TryNormalizeDomains(string[]? rawList, out string[] normalized, out string error)
+    {
+        List<string> items = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        if (rawList is not null)
+        {
+            foreach (string raw in rawList)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (!GeminiSandboxSettingsStore.TryValidateDomainPattern(raw, out string clean, out error))
+                {
+                    normalized = [];
+                    return false;
+                }
+
+                if (seen.Add(clean))
+                    items.Add(clean);
+            }
+        }
+
+        normalized = [.. items];
+        error      = string.Empty;
+        return true;
     }
 
     private static string[] FormatAllowedSessions(AgentSessionKind sessions)

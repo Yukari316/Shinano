@@ -80,3 +80,66 @@ export interface AgentToolsState {
   enabledTools: AgentToolItem[]
   availableToAdd: AgentToolItem[]
 }
+
+export interface SandboxSettings {
+  enabled: boolean
+  maxConcurrentSandboxes: number
+  memoryLimitMb: number
+  vfsQuotaMb: number
+  execTimeoutSeconds: number
+  enableL3: boolean
+  allowNetwork: boolean
+  blockPrivateNetworks: boolean
+  proxyUrl: string
+  denyCidrs: string[]
+  allowCidrs: string[]
+  denyDomains: string[]
+  allowDomains: string[]
+  nativeLibraryPath: string
+  wasmAssetsPath: string
+  nativeLibraryFound: boolean
+  wasmAssetsFound: boolean
+  activeSessions: number
+  lastError: string | null
+}
+
+export interface SpeechSettings {
+  enabled: boolean
+  baseUrl: string
+  defaultModel: string
+  defaultVoice: string
+  responseFormat: string
+  speed: number
+  maxCharacters: number
+  timeoutSeconds: number
+  allowVoiceClone: boolean
+}
+
+export interface SpeechTestResult {
+  healthy: boolean
+  message: string
+  detail: string
+}
+
+export interface SpeechVoiceItem {
+  id: string
+  name: string
+  model: string
+  taskMode: string
+  description: string
+}
+
+export interface SpeechVoicesPage {
+  total: number
+  offset: number
+  limit: number
+  models: string[]
+  items: SpeechVoiceItem[]
+}
+
+export interface OutboundSettings {
+  maxMessagesPerTurn: number
+  maxFilesPerTurn: number
+  maxFileSizeMb: number
+  shortPlainTextThreshold: number
+}
