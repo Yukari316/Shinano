@@ -10,6 +10,9 @@ internal static class ReplyTexts
     public const string TOO_MANY_IMAGES       = "一口气塞这么多图，眼睛都看花了喵！";
     public const string IMAGE_TOO_LARGE       = "这图也太大了，吞不下去！";
     public const string IMAGE_DOWNLOAD_FAILED = "图被夹了，你找服务器要去";
+    public const string MEDIA_TOO_LARGE       = "文件太大了吃不掉喵！";
+    public const string MEDIA_DOWNLOAD_FAILED = "文件被夹了，你找服务器要去";
+    public const string TOO_MANY_ATTACHMENTS  = "一口气塞这么多东西，脑袋要炸了喵！";
     public const string EMPTY_RESPONSE        = "Gemini 憋了半天一个字都没憋出来喵";
     public const string CONTEXT_EXPIRED       = "记忆丢失了喵，只能重新聊了喵";
     public const string REQUEST_TIMEOUT       = "Gemini 想太久睡着了，等会再问吧";

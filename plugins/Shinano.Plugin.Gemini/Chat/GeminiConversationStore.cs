@@ -13,9 +13,12 @@ public sealed class GeminiConversationStore
 {
     private const int MAX_CONSUMED_MESSAGE_IDS = 512;
 
-    private readonly Lock                                                             _sync     = new();
-    private readonly Dictionary<(GeminiSessionKind Kind, GroupId GroupId, UserId UserId), Session> _sessions = [];
-    private readonly TimeProvider                                                     _time;
+    private readonly Lock                                      _sync     = new();
+    private readonly Dictionary<GeminiSessionKey, Session>     _sessions = [];
+    private readonly TimeProvider                              _time;
+
+    /// <summary>当某个对话会话被重置、清空、达到轮数上限、上下文失效或闲置过期时触发，供清理沙箱工作区与远端 Files API 文件。</summary>
+    public event Action<GeminiSessionKey>? SessionDisposed;
 
     /// <summary>创建会话存储。</summary>
     public GeminiConversationStore(TimeProvider time) => _time = time;
@@ -34,8 +37,9 @@ public sealed class GeminiConversationStore
         out GeminiTurnLease lease)
     {
         int effectiveLimit = Math.Max(1, maxTurns);
-        (GeminiSessionKind Kind, GroupId GroupId, UserId UserId) key = NormalizeKey(sessionKind, groupId, userId);
+        GeminiSessionKey key = GeminiSessionKey.Normalize(sessionKind, groupId, userId);
         DateTimeOffset now = _time.GetUtcNow();
+        bool notifyDisposed = false;
 
         lock (_sync)
         {
@@ -55,23 +59,28 @@ public sealed class GeminiConversationStore
             bool willReset = session.CompletedTurns >= effectiveLimit
                              || string.IsNullOrEmpty(session.LastInteractionId)
                              || IsExpired(session, now, idleTimeout);
+            notifyDisposed = willReset && session.CompletedTurns > 0;
 
             lease = new GeminiTurnLease
             {
-                SessionKind             = key.Kind,
-                GroupId                 = key.GroupId,
-                UserId                  = key.UserId,
-                ResetPrevious           = willReset && session.CompletedTurns > 0,
-                TurnNumber              = willReset ? 1 : session.CompletedTurns + 1,
-                TurnLimit               = effectiveLimit,
-                PreviousInteractionId   = willReset ? null : session.LastInteractionId,
-                PreviousTotalTokens     = willReset ? 0 : session.CumulativeTotalTokens,
+                SessionKind              = key.Kind,
+                GroupId                  = key.GroupId,
+                UserId                   = key.UserId,
+                ResetPrevious            = notifyDisposed,
+                TurnNumber               = willReset ? 1 : session.CompletedTurns + 1,
+                TurnLimit                = effectiveLimit,
+                PreviousInteractionId    = willReset ? null : session.LastInteractionId,
+                PreviousTotalTokens      = willReset ? 0 : session.CumulativeTotalTokens,
                 PreviousHistoryWatermark = willReset ? null : session.HistoryWatermark,
                 ConsumedMessageIds       = willReset ? new HashSet<long>() : new HashSet<long>(session.ConsumedMessageIds),
                 SessionVersion           = session.Version
             };
-            return true;
         }
+
+        if (notifyDisposed)
+            NotifyDisposed(key);
+
+        return true;
     }
 
     /// <summary>
@@ -85,9 +94,10 @@ public sealed class GeminiConversationStore
         ChatArchiveCursor?    newHistoryWatermark = null,
         IEnumerable<long>?    consumedMessageIds = null)
     {
-        (GeminiSessionKind Kind, GroupId GroupId, UserId UserId) key = (lease.SessionKind, lease.GroupId, lease.UserId);
+        GeminiSessionKey key = lease.SessionKey;
         long addedTokens = Math.Max(0, turnTotalTokens);
         DateTimeOffset now = _time.GetUtcNow();
+        bool notifyDisposed = false;
         lock (_sync)
         {
             if (!_sessions.TryGetValue(key, out Session? session)) return;
@@ -114,17 +124,22 @@ public sealed class GeminiConversationStore
             if (session.CompletedTurns >= lease.TurnLimit)
             {
                 _sessions.Remove(key);
-                return;
+                notifyDisposed = true;
             }
-
-            session.LastInteractionId = interactionId;
-            session.LastReplyAt = now;
-            if (newHistoryWatermark is { } watermark)
-                session.HistoryWatermark = watermark;
-            if (consumedMessageIds is not null)
-                RecordConsumedMessageIds(session, consumedMessageIds);
-            session.InFlight = false;
+            else
+            {
+                session.LastInteractionId = interactionId;
+                session.LastReplyAt = now;
+                if (newHistoryWatermark is { } watermark)
+                    session.HistoryWatermark = watermark;
+                if (consumedMessageIds is not null)
+                    RecordConsumedMessageIds(session, consumedMessageIds);
+                session.InFlight = false;
+            }
         }
+
+        if (notifyDisposed)
+            NotifyDisposed(key);
     }
 
     /// <summary>
@@ -133,7 +148,8 @@ public sealed class GeminiConversationStore
     /// </summary>
     public void AbortTurn(GeminiTurnLease lease, bool invalidateContext = false)
     {
-        (GeminiSessionKind Kind, GroupId GroupId, UserId UserId) key = (lease.SessionKind, lease.GroupId, lease.UserId);
+        GeminiSessionKey key = lease.SessionKey;
+        bool notifyDisposed = false;
         lock (_sync)
         {
             if (!_sessions.TryGetValue(key, out Session? session)) return;
@@ -149,29 +165,43 @@ public sealed class GeminiConversationStore
                 session.ConsumedOrder.Clear();
                 session.Version++;
                 _sessions.Remove(key);
-                return;
+                notifyDisposed = true;
             }
-
-            if (session.CompletedTurns == 0) _sessions.Remove(key);
+            else if (session.CompletedTurns == 0)
+            {
+                _sessions.Remove(key);
+                notifyDisposed = true;
+            }
         }
+
+        if (notifyDisposed)
+            NotifyDisposed(key);
     }
 
     /// <summary>清空指定会话的对话上下文；若当前有生成中请求，仍可递增版本号阻止其完成时回写旧上下文。</summary>
     public void Clear(GeminiSessionKind sessionKind, GroupId groupId, UserId userId)
     {
-        (GeminiSessionKind Kind, GroupId GroupId, UserId UserId) key = NormalizeKey(sessionKind, groupId, userId);
+        GeminiSessionKey key = GeminiSessionKey.Normalize(sessionKind, groupId, userId);
+        bool hadSession = false;
         lock (_sync)
         {
-            if (!_sessions.TryGetValue(key, out Session? session)) return;
-            session.LastInteractionId = null;
-            session.CompletedTurns = 0;
-            session.CumulativeTotalTokens = 0;
-            session.HistoryWatermark = null;
-            session.ConsumedMessageIds.Clear();
-            session.ConsumedOrder.Clear();
-            session.Version++;
-            if (!session.InFlight) _sessions.Remove(key);
+            if (_sessions.TryGetValue(key, out Session? session))
+            {
+                hadSession = true;
+                session.LastInteractionId = null;
+                session.CompletedTurns = 0;
+                session.CumulativeTotalTokens = 0;
+                session.HistoryWatermark = null;
+                session.ConsumedMessageIds.Clear();
+                session.ConsumedOrder.Clear();
+                session.Version++;
+                if (!session.InFlight) _sessions.Remove(key);
+            }
         }
+
+        // 即使会话尚未提交过上下文，也可能在执行中途创建了沙箱或上传了远端文件，统一触发清理。
+        if (hadSession || SessionDisposed is not null)
+            NotifyDisposed(key);
     }
 
     /// <summary>释放闲置超过 <paramref name="idleTimeout" /> 的会话，由插件的后台任务定期调用；生成中的会话不受影响。</summary>
@@ -179,16 +209,21 @@ public sealed class GeminiConversationStore
     public int PurgeExpired(TimeSpan idleTimeout)
     {
         DateTimeOffset now = _time.GetUtcNow();
+        GeminiSessionKey[] expired;
         lock (_sync)
         {
-            (GeminiSessionKind Kind, GroupId GroupId, UserId UserId)[] expired =
+            expired =
             [
                 .. _sessions.Where(pair => !pair.Value.InFlight && (pair.Value.CompletedTurns == 0 || IsExpired(pair.Value, now, idleTimeout)))
                             .Select(pair => pair.Key)
             ];
-            foreach ((GeminiSessionKind Kind, GroupId GroupId, UserId UserId) key in expired) _sessions.Remove(key);
-            return expired.Length;
+            foreach (GeminiSessionKey key in expired) _sessions.Remove(key);
         }
+
+        foreach (GeminiSessionKey key in expired)
+            NotifyDisposed(key);
+
+        return expired.Length;
     }
 
     /// <summary>查询当前已完成轮数（供测试核对）。</summary>
@@ -196,7 +231,7 @@ public sealed class GeminiConversationStore
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue(NormalizeKey(sessionKind, groupId, userId), out Session? session) ? session.CompletedTurns : 0;
+            return _sessions.TryGetValue(GeminiSessionKey.Normalize(sessionKind, groupId, userId), out Session? session) ? session.CompletedTurns : 0;
         }
     }
 
@@ -205,7 +240,7 @@ public sealed class GeminiConversationStore
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue(NormalizeKey(sessionKind, groupId, userId), out Session? session) ? session.LastInteractionId : null;
+            return _sessions.TryGetValue(GeminiSessionKey.Normalize(sessionKind, groupId, userId), out Session? session) ? session.LastInteractionId : null;
         }
     }
 
@@ -214,7 +249,7 @@ public sealed class GeminiConversationStore
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue(NormalizeKey(sessionKind, groupId, userId), out Session? session) ? session.CumulativeTotalTokens : 0;
+            return _sessions.TryGetValue(GeminiSessionKey.Normalize(sessionKind, groupId, userId), out Session? session) ? session.CumulativeTotalTokens : 0;
         }
     }
 
@@ -223,23 +258,28 @@ public sealed class GeminiConversationStore
     {
         lock (_sync)
         {
-            return _sessions.TryGetValue(NormalizeKey(GeminiSessionKind.GroupShared, groupId, default), out Session? session)
+            return _sessions.TryGetValue(GeminiSessionKey.Normalize(GeminiSessionKind.GroupShared, groupId, default), out Session? session)
                 ? session.HistoryWatermark
                 : null;
         }
     }
 
-    private static (GeminiSessionKind Kind, GroupId GroupId, UserId UserId) NormalizeKey(
-        GeminiSessionKind sessionKind,
-        GroupId           groupId,
-        UserId            userId) =>
-        sessionKind switch
+    private void NotifyDisposed(GeminiSessionKey key)
+    {
+        Action<GeminiSessionKey>? handlers = SessionDisposed;
+        if (handlers is null) return;
+        foreach (Delegate d in handlers.GetInvocationList())
         {
-            GeminiSessionKind.GroupShared   => (GeminiSessionKind.GroupShared, groupId, default),
-            GeminiSessionKind.GroupPersonal => (GeminiSessionKind.GroupPersonal, groupId, userId),
-            GeminiSessionKind.Private       => (GeminiSessionKind.Private, default, userId),
-            _                               => throw new ArgumentOutOfRangeException(nameof(sessionKind), sessionKind, "不支持的会话类型")
-        };
+            try
+            {
+                ((Action<GeminiSessionKey>)d)(key);
+            }
+            catch
+            {
+                // 清理回调异常不阻断会话状态机。
+            }
+        }
+    }
 
     private static void RecordConsumedMessageIds(Session session, IEnumerable<long> messageIds)
     {
@@ -283,6 +323,9 @@ public readonly struct GeminiTurnLease
 
     /// <summary>发言者；群共享会话为 default。</summary>
     public UserId UserId { get; init; }
+
+    /// <summary>规范化后的会话唯一键。</summary>
+    public GeminiSessionKey SessionKey => GeminiSessionKey.Normalize(SessionKind, GroupId, UserId);
 
     /// <summary>本次是否因超轮或闲置超时而重置了之前的上下文。</summary>
     public bool ResetPrevious { get; init; }

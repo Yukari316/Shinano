@@ -1,8 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <!-- C# P/Invoke 调用 nanocell-ffi 原生动态库所需。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
   <ItemGroup>
     <!-- 契约与 Sora 由宿主提供，插件包内不携带。 -->
     <ProjectReference Include="../../src/Shinano.Framework/Shinano.Framework.csproj" Private="false" ExcludeAssets="runtime"/>
+    <!-- 纯托管 MIT 许可的 SILK v3 解码库，用于将 QQ 语音解码为 PCM/WAV 供 Gemini 原生读取与沙箱处理。 -->
+    <PackageReference Include="DrAbc.SilkCodec"/>
   </ItemGroup>
 
   <ItemGroup>

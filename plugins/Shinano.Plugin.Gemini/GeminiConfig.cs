@@ -53,8 +53,8 @@ public sealed class GeminiConfig
 
     /// <summary>单次用户提问内允许连续执行的最大 Tool Call 步数。</summary>
     [Display(Name = "单轮最大工具调用步数", Description = "单次提问内允许模型连续发起工具调用的最大轮次，达到上限后强制基于已有信息作答", Order = 10)]
-    [Range(1, 20, ErrorMessage = "单轮最大工具调用步数必须在 1 到 20 之间")]
-    public int MaxToolCallSteps { get; set; } = 5;
+    [Range(1, 40, ErrorMessage = "单轮最大工具调用步数必须在 1 到 40 之间")]
+    public int MaxToolCallSteps { get; set; } = 15;
 
     /// <summary>Gemini API 根地址。</summary>
     [Display(Name = "API Base URL", Description = "需兼容官方 Gemini Interactions API，默认官方地址", Order = 11)]

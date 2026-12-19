@@ -23,6 +23,8 @@
         <PackageVersion Include="CSharpMath.Rendering" Version="0.5.1"/>
         <PackageVersion Include="PuppeteerSharp" Version="25.15.0"/>
         <PackageVersion Include="QRCoder" Version="1.8.1"/>
+        <!-- Audio -->
+        <PackageVersion Include="DrAbc.SilkCodec" Version="1.0.0"/>
         <!-- Storage -->
         <PackageVersion Include="SqlSugarCore" Version="5.1.4.221"/>
         <PackageVersion Include="Npgsql" Version="10.0.3"/>

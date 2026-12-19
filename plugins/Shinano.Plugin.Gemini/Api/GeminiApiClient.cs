@@ -255,15 +255,10 @@ public sealed class GeminiApiClient : IDisposable
             }
 
             foreach (GeminiMediaPart media in request.Images)
-            {
-                inputItems.Add(
-                    new JsonObject
-                    {
-                        ["type"]      = "image",
-                        ["mime_type"] = media.MediaType,
-                        ["data"]      = Convert.ToBase64String(media.Data)
-                    });
-            }
+                inputItems.Add(BuildMediaContentNode(media));
+
+            foreach (GeminiMediaPart media in request.Media)
+                inputItems.Add(BuildMediaContentNode(media));
         }
 
         JsonObject payload = new()
@@ -333,15 +328,10 @@ public sealed class GeminiApiClient : IDisposable
         }
 
         foreach (GeminiMediaPart media in functionResult.Images)
-        {
-            resultItems.Add(
-                new JsonObject
-                {
-                    ["type"]      = "image",
-                    ["mime_type"] = media.MediaType,
-                    ["data"]      = Convert.ToBase64String(media.Data)
-                });
-        }
+            resultItems.Add(BuildMediaContentNode(media));
+
+        foreach (GeminiMediaPart media in functionResult.Media)
+            resultItems.Add(BuildMediaContentNode(media));
 
         if (resultItems.Count == 0)
         {
@@ -362,6 +352,30 @@ public sealed class GeminiApiClient : IDisposable
         };
         if (functionResult.IsError)
             node["is_error"] = true;
+        return node;
+    }
+
+    private static JsonObject BuildMediaContentNode(GeminiMediaPart media)
+    {
+        string type = media.Kind switch
+        {
+            GeminiMediaKind.Audio    => "audio",
+            GeminiMediaKind.Video    => "video",
+            GeminiMediaKind.Document => "document",
+            _                        => "image"
+        };
+
+        JsonObject node = new()
+        {
+            ["type"]      = type,
+            ["mime_type"] = media.MediaType
+        };
+
+        if (!string.IsNullOrWhiteSpace(media.FileUri))
+            node["uri"] = media.FileUri;
+        else
+            node["data"] = Convert.ToBase64String(media.Data);
+
         return node;
     }
 

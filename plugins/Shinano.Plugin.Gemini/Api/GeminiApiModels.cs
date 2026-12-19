@@ -22,14 +22,42 @@ public sealed class GeminiModelInfo
     public required IReadOnlyList<string> AllowedEfforts { get; init; }
 }
 
-/// <summary>内联多媒体数据（当前用于图片）。</summary>
+/// <summary>Gemini Interactions API 支持的原生多模态类型。</summary>
+public enum GeminiMediaKind
+{
+    /// <summary>图片（<c>type: "image"</c>）。</summary>
+    Image,
+
+    /// <summary>音频（<c>type: "audio"</c>）。</summary>
+    Audio,
+
+    /// <summary>视频（<c>type: "video"</c>）。</summary>
+    Video,
+
+    /// <summary>文档（<c>type: "document"</c>，如 PDF）。</summary>
+    Document
+}
+
+/// <summary>多模态输入或工具返回部件（支持 Gemini Files API 引用 URI 与内联字节兜底）。</summary>
 public sealed class GeminiMediaPart
 {
-    /// <summary>MIME 类型（如 <c>image/jpeg</c>）。</summary>
+    /// <summary>多模态类型（默认图片）。</summary>
+    public GeminiMediaKind Kind { get; init; } = GeminiMediaKind.Image;
+
+    /// <summary>MIME 类型（如 <c>image/jpeg</c>、<c>audio/wav</c>、<c>video/mp4</c>、<c>application/pdf</c>）。</summary>
     public required string MediaType { get; init; }
 
-    /// <summary>原始字节。</summary>
-    public required byte[] Data { get; init; }
+    /// <summary>原始字节；已上传至 Gemini Files API 并填写 <see cref="FileUri" /> 时可为空数组。</summary>
+    public byte[] Data { get; init; } = [];
+
+    /// <summary>Gemini Files API 返回的远端文件 URI；非空时 Interactions API 仅传递 URI 引用而不内联 base64。</summary>
+    public string? FileUri { get; init; }
+
+    /// <summary>Gemini Files API 文件资源名（如 <c>files/abc123</c>），供会话结束时按需清理。</summary>
+    public string? RemoteFileName { get; init; }
+
+    /// <summary>原始文件名或展示名（可选）。</summary>
+    public string? DisplayName { get; init; }
 }
 
 /// <summary>向 Gemini Interactions API 声明的一个自定义函数工具。</summary>
@@ -73,6 +101,9 @@ public sealed class GeminiFunctionResultPart
     /// <summary>可选的多模态图片结果列表。</summary>
     public IReadOnlyList<GeminiMediaPart> Images { get; init; } = [];
 
+    /// <summary>可选的通用多模态结果列表（图片、音频、视频、文档，优先使用 Files API URI）。</summary>
+    public IReadOnlyList<GeminiMediaPart> Media { get; init; } = [];
+
     /// <summary>是否代表工具执行出错。</summary>
     public bool IsError { get; init; }
 }
@@ -106,6 +137,9 @@ public sealed class GeminiGenerateRequest
 
     /// <summary>本轮附带的图片列表。</summary>
     public IReadOnlyList<GeminiMediaPart> Images { get; init; } = [];
+
+    /// <summary>本轮附带的通用多模态列表（音频、视频、文档或已上传至 Files API 的图片）。</summary>
+    public IReadOnlyList<GeminiMediaPart> Media { get; init; } = [];
 
     /// <summary>本次可供模型调用的自定义函数工具声明列表。</summary>
     public IReadOnlyList<GeminiFunctionToolDeclaration> FunctionTools { get; init; } = [];

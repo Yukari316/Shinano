@@ -69,9 +69,9 @@ public static class GeminiTriggerParser
                 sessionKind = isGroup ? GeminiSessionKind.GroupShared : GeminiSessionKind.Private;
                 return BuildMatch(body, sessionKind, index, sharedRemainder, resolveMemberName);
 
-            case ImageSegment:
-                // 允许用户先发图再打 #消息（不带前置 @）；若图后先出现 @ 则按非标准触发忽略。
-                while (index < body.Count && (body[index] is ImageSegment || IsWhitespaceText(body[index])))
+            case ImageSegment or AudioSegment or VideoSegment or FileSegment:
+                // 允许用户先发图/语音/视频/文件再打 #消息（不带前置 @）；若媒体后先出现 @ 则按非标准触发忽略。
+                while (index < body.Count && (body[index] is ImageSegment or AudioSegment or VideoSegment or FileSegment || IsWhitespaceText(body[index])))
                     index++;
 
                 if (index >= body.Count || body[index] is not TextSegment afterImageText)
@@ -177,8 +177,9 @@ public static class GeminiTriggerParser
         }
 
         string afterPrefix = prompt.ToString().Trim();
-        bool hasImageOrReply = body.OfType<ImageSegment>().Any() || body.OfType<ReplySegment>().Any();
-        bool isReset = !hasTrailingMention && !body.OfType<ImageSegment>().Any() && IsResetCommand(afterPrefix);
+        bool hasAnyMedia = body.Any(s => s is ImageSegment or AudioSegment or VideoSegment or FileSegment);
+        bool hasImageOrReply = hasAnyMedia || body.OfType<ReplySegment>().Any();
+        bool isReset = !hasTrailingMention && !hasAnyMedia && IsResetCommand(afterPrefix);
 
         return new GeminiTriggerMatch
         {
