@@ -1,13 +1,16 @@
 #Requires -Version 7.0
-# 生成发布包：artifacts/release/shinano-<版本>-win-x64.zip 与 shinano-<版本>-linux-x64.tar.gz。
+# 生成发布包：artifacts/release/shinano-<版本>-<rid>.zip（Windows）或 .tar.gz（Linux/macOS）。
+# 默认仅打包当前宿主机平台（如 Windows x64 下为 win-x64）；传入 -Runtime 可指定一个或多个平台。
 # 每个包自带运行时，只含目标平台的原生库；目录为 host/（宿主与工具）、monitor/、bundled-plugins/（插件包 zip）、scripts/。
 # 需要 .NET SDK、Node.js 与 pnpm。版本号取自 Directory.Build.props。
 # 发布打包会调用同级相对路径 ../nanocell（或 -NanocellDir）自带的 scripts/build-ffi.mjs 与
 # scripts/package-toolbox.mjs，并按目标平台整理 nanocell_ffi 动态库与 L2 wasm 资产到 host/；
-# Shinano 打包脚本不包含 nanocell 的构建细节，插件包本身继续保持平台无关、不含 runtimes/。
+# 跨平台打包时可优先复用 -NanocellFfiDir 或 ../nanocell/dist/ffi 中已构建的 nanocell-ffi SDK 产物，
+# 插件包本身继续保持平台无关、不含 runtimes/。
 param(
-    [string[]] $Runtime = @('win-x64', 'linux-x64'),
+    [string[]] $Runtime = @(),
     [string]   $NanocellDir = '',
+    [string]   $NanocellFfiDir = '',
     [string]   $NanocellLinuxGlibc = ''
 )
 
@@ -16,6 +19,17 @@ $repo = Split-Path -Parent $PSScriptRoot
 $nanocell = if ([string]::IsNullOrWhiteSpace($NanocellDir)) { Join-Path (Split-Path -Parent $repo) 'nanocell' } else { $NanocellDir }
 $release = Join-Path $repo 'artifacts/release'
 $work = Join-Path $release 'work'
+
+function Get-HostRid {
+    $os = if ($IsWindows) { 'win' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    return "$os-$arch"
+}
+
+$hostRid = Get-HostRid
+if ($Runtime.Count -eq 0) {
+    $Runtime = @($hostRid)
+}
 
 function Get-NanocellTargetSpec([string] $rid) {
     switch ($rid) {
@@ -27,6 +41,18 @@ function Get-NanocellTargetSpec([string] $rid) {
         'osx-arm64'   { return @{ Target = 'aarch64-apple-darwin';       PlatformTag = 'darwin-arm64';     LibName = 'libnanocell_ffi.dylib'; IsLinux = $false } }
         default       { throw "不支持的目标平台 RID（无法映射到 nanocell build-ffi target）：$rid" }
     }
+}
+
+function Find-StagedNanocellLib([string] $searchRoot, [string] $platformTag, [string] $libName) {
+    if ([string]::IsNullOrWhiteSpace($searchRoot) -or -not (Test-Path $searchRoot)) {
+        return $null
+    }
+
+    return Get-ChildItem $searchRoot -Directory -Filter "nanocell-ffi-*-$platformTag" |
+        Sort-Object LastWriteTimeUtc -Descending |
+        ForEach-Object { Join-Path $_.FullName "lib/$libName" } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
 }
 
 function Build-NanocellToolbox([string] $nanocellRoot, [string] $stageDir) {
@@ -48,26 +74,38 @@ function Build-NanocellToolbox([string] $nanocellRoot, [string] $stageDir) {
     return [string]$wasmDir
 }
 
-function Stage-NanocellForRid([string] $nanocellRoot, [string] $rid, [string] $ffiStageDir, [string] $toolboxWasmDir, [string] $hostDir, [string] $linuxGlibc) {
-    $script = Join-Path $nanocellRoot 'scripts/build-ffi.mjs'
-    if (-not (Test-Path $script)) {
-        throw "未找到 nanocell FFI 构建脚本：$script（请确认相对路径 ../nanocell 或通过 -NanocellDir 指定）"
-    }
-
+function Stage-NanocellForRid([string] $nanocellRoot, [string] $rid, [string] $currentHostRid, [string] $ffiStageDir, [string] $prebuiltFfiDir, [string] $toolboxWasmDir, [string] $hostDir, [string] $linuxGlibc) {
     $spec = Get-NanocellTargetSpec $rid
-    $buildArgs = @($script, '--target', $spec.Target, '--out-dir', $ffiStageDir)
-    if ($spec.IsLinux -and -not [string]::IsNullOrWhiteSpace($linuxGlibc)) {
-        $buildArgs += @('--glibc', $linuxGlibc)
+    $libPath = $null
+
+    if (-not [string]::IsNullOrWhiteSpace($prebuiltFfiDir)) {
+        $libPath = Find-StagedNanocellLib $prebuiltFfiDir $spec.PlatformTag $spec.LibName
+    }
+    elseif ($rid -ne $currentHostRid) {
+        # 跨平台打包时优先复用 ../nanocell/dist/ffi 中由目标平台或 CI 预先生成的 SDK 产物。
+        $libPath = Find-StagedNanocellLib (Join-Path $nanocellRoot 'dist/ffi') $spec.PlatformTag $spec.LibName
     }
 
-    Invoke-Native node @buildArgs | Out-Host
+    if ($libPath) {
+        Write-Host "复用已有 $rid 原生库产物：$libPath"
+    }
+    else {
+        $script = Join-Path $nanocellRoot 'scripts/build-ffi.mjs'
+        if (-not (Test-Path $script)) {
+            throw "未找到 nanocell FFI 构建脚本：$script（请确认相对路径 ../nanocell 或通过 -NanocellDir 指定）"
+        }
 
-    $libPath = Get-ChildItem $ffiStageDir -Directory -Filter "nanocell-ffi-*-$($spec.PlatformTag)" |
-        ForEach-Object { Join-Path $_.FullName "lib/$($spec.LibName)" } |
-        Where-Object { Test-Path $_ } |
-        Select-Object -First 1
+        $buildArgs = @($script, '--target', $spec.Target, '--out-dir', $ffiStageDir)
+        if ($spec.IsLinux -and -not [string]::IsNullOrWhiteSpace($linuxGlibc)) {
+            $buildArgs += @('--glibc', $linuxGlibc)
+        }
+
+        Invoke-Native node @buildArgs | Out-Host
+        $libPath = Find-StagedNanocellLib $ffiStageDir $spec.PlatformTag $spec.LibName
+    }
+
     if (-not $libPath) {
-        throw "nanocell build-ffi.mjs 未在 $ffiStageDir 中产出 $rid 所需的 $($spec.LibName)"
+        throw "未找到 $rid 所需的 $($spec.LibName)（可在对应平台或 CI 构建后放入 ../nanocell/dist/ffi 或通过 -NanocellFfiDir 指定）"
     }
 
     Copy-Item $libPath (Join-Path $hostDir $spec.LibName) -Force
@@ -155,7 +193,7 @@ foreach ($rid in $Runtime) {
     # 工具先于宿主发布到同一目录：两者共用运行时文件，重叠的程序集以宿主（含 ASP.NET Core 框架）的版本为准。
     Invoke-Native dotnet publish (Join-Path $repo 'src/Shinano.Tool/Shinano.Tool.csproj') -c Release -r $rid --self-contained -o (Join-Path $package 'host')
     Invoke-Native dotnet publish (Join-Path $repo 'src/Shinano.Host/Shinano.Host.csproj') -c Release -r $rid --self-contained -o (Join-Path $package 'host')
-    Stage-NanocellForRid $nanocell $rid $nanocellFfiStage $nanocellToolboxWasm (Join-Path $package 'host') $NanocellLinuxGlibc
+    Stage-NanocellForRid $nanocell $rid $hostRid $nanocellFfiStage $NanocellFfiDir $nanocellToolboxWasm (Join-Path $package 'host') $NanocellLinuxGlibc
     Invoke-Native dotnet publish (Join-Path $repo 'src/Shinano.Monitor/Shinano.Monitor.csproj') -c Release -r $rid --self-contained -o (Join-Path $package 'monitor')
     Copy-Item $plugins (Join-Path $package 'bundled-plugins') -Recurse
     Copy-Item (Join-Path $repo 'scripts') (Join-Path $package 'scripts') -Recurse

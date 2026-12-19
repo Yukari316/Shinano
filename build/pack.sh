@@ -1,18 +1,55 @@
 #!/bin/sh
-# 生成发布包：artifacts/release/shinano-<版本>-win-x64.zip 与 shinano-<版本>-linux-x64.tar.gz。
+# 生成发布包：artifacts/release/shinano-<版本>-<rid>.zip（Windows）或 .tar.gz（Linux/macOS）。
+# 默认仅打包当前宿主机平台；传入参数可指定一个或多个 RID（用法：build/pack.sh [rid ...]）。
 # 每个包自带运行时，只含目标平台的原生库；目录为 host/（宿主与工具）、monitor/、bundled-plugins/（插件包 zip）、scripts/。
-# 需要 .NET SDK、Node.js、pnpm、zip 与 tar。版本号取自 Directory.Build.props。用法：build/pack.sh [rid ...]
+# 需要 .NET SDK、Node.js、pnpm、zip 与 tar。版本号取自 Directory.Build.props。
 # 发布打包会调用同级相对路径 ../nanocell（或 SHINANO_NANOCELL_DIR）自带的 scripts/build-ffi.mjs 与
 # scripts/package-toolbox.mjs，并按目标平台整理 nanocell_ffi 动态库与 L2 wasm 资产到 host/；
-# Shinano 打包脚本不包含 nanocell 的构建细节，插件包本身继续保持平台无关、不含 runtimes/。
-# 可选环境变量：SHINANO_NANOCELL_DIR、SHINANO_NANOCELL_LINUX_GLIBC（如 2.28）。
+# 跨平台打包时可优先复用 SHINANO_NANOCELL_FFI_DIR 或 ../nanocell/dist/ffi 中已构建的 nanocell-ffi SDK 产物，
+# 插件包本身继续保持平台无关、不含 runtimes/。
+# 可选环境变量：SHINANO_NANOCELL_DIR、SHINANO_NANOCELL_FFI_DIR、SHINANO_NANOCELL_LINUX_GLIBC（如 2.28）。
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 nanocell=${SHINANO_NANOCELL_DIR:-"$(dirname -- "$repo")/nanocell"}
+nanocell_prebuilt_ffi=${SHINANO_NANOCELL_FFI_DIR:-""}
 nanocell_linux_glibc=${SHINANO_NANOCELL_LINUX_GLIBC:-""}
 release="$repo/artifacts/release"
 work="$release/work"
-runtimes=${*:-win-x64 linux-x64}
+
+detect_host_rid() {
+    os=$(uname -s)
+    arch=$(uname -m)
+    case "$os" in
+        Linux) os_id="linux" ;;
+        Darwin) os_id="osx" ;;
+        MINGW*|MSYS*|CYGWIN*) os_id="win" ;;
+        *) os_id="unknown" ;;
+    esac
+    case "$arch" in
+        x86_64|amd64) arch_id="x64" ;;
+        aarch64|arm64) arch_id="arm64" ;;
+        *) arch_id="$arch" ;;
+    esac
+    printf '%s-%s' "$os_id" "$arch_id"
+}
+
+host_rid=$(detect_host_rid)
+runtimes=${*:-$host_rid}
+
+find_staged_nanocell_lib() {
+    search_root="$1"
+    platform_tag="$2"
+    lib_name="$3"
+    found_lib=""
+    if [ -n "$search_root" ] && [ -d "$search_root" ]; then
+        for candidate in "$search_root"/nanocell-ffi-*-"$platform_tag"/lib/"$lib_name"; do
+            if [ -f "$candidate" ]; then
+                found_lib="$candidate"
+            fi
+        done
+    fi
+    printf '%s' "$found_lib"
+}
 
 build_nanocell_toolbox() {
     stage_dir="$1"
@@ -41,11 +78,6 @@ stage_nanocell_for_rid() {
     rid="$1"
     ffi_stage_dir="$2"
     host_dir="$3"
-    script="$nanocell/scripts/build-ffi.mjs"
-    if [ ! -f "$script" ]; then
-        echo "错误：未找到 nanocell FFI 构建脚本：$script（请确认相对路径 ../nanocell 或设置 SHINANO_NANOCELL_DIR）" >&2
-        exit 1
-    fi
 
     is_linux=0
     case "$rid" in
@@ -61,21 +93,34 @@ stage_nanocell_for_rid() {
             ;;
     esac
 
-    if [ "$is_linux" -eq 1 ] && [ -n "$nanocell_linux_glibc" ]; then
-        node "$script" --target "$rust_target" --out-dir "$ffi_stage_dir" --glibc "$nanocell_linux_glibc"
-    else
-        node "$script" --target "$rust_target" --out-dir "$ffi_stage_dir"
+    lib_path=""
+    if [ -n "$nanocell_prebuilt_ffi" ]; then
+        lib_path=$(find_staged_nanocell_lib "$nanocell_prebuilt_ffi" "$platform_tag" "$lib_name")
+    elif [ "$rid" != "$host_rid" ]; then
+        # 跨平台打包时优先复用 ../nanocell/dist/ffi 中由目标平台或 CI 预先生成的 SDK 产物。
+        lib_path=$(find_staged_nanocell_lib "$nanocell/dist/ffi" "$platform_tag" "$lib_name")
     fi
 
-    lib_path=""
-    for candidate in "$ffi_stage_dir"/nanocell-ffi-*-"$platform_tag"/lib/"$lib_name"; do
-        if [ -f "$candidate" ]; then
-            lib_path="$candidate"
-            break
+    if [ -n "$lib_path" ]; then
+        echo "复用已有 $rid 原生库产物：$lib_path"
+    else
+        script="$nanocell/scripts/build-ffi.mjs"
+        if [ ! -f "$script" ]; then
+            echo "错误：未找到 nanocell FFI 构建脚本：$script（请确认相对路径 ../nanocell 或设置 SHINANO_NANOCELL_DIR）" >&2
+            exit 1
         fi
-    done
+
+        if [ "$is_linux" -eq 1 ] && [ -n "$nanocell_linux_glibc" ]; then
+            node "$script" --target "$rust_target" --out-dir "$ffi_stage_dir" --glibc "$nanocell_linux_glibc"
+        else
+            node "$script" --target "$rust_target" --out-dir "$ffi_stage_dir"
+        fi
+
+        lib_path=$(find_staged_nanocell_lib "$ffi_stage_dir" "$platform_tag" "$lib_name")
+    fi
+
     if [ -z "$lib_path" ]; then
-        echo "错误：nanocell build-ffi.mjs 未在 $ffi_stage_dir 中产出 $rid 所需的 $lib_name" >&2
+        echo "错误：未找到 $rid 所需的 $lib_name（可在对应平台或 CI 构建后放入 ../nanocell/dist/ffi 或设置 SHINANO_NANOCELL_FFI_DIR）" >&2
         exit 1
     fi
 
