@@ -87,13 +87,22 @@ public sealed class NanocellNative : IDisposable
                 PreferredLibraryPath = fullPath;
             }
 
-            uint abi = NativeMethods.AbiVersion();
-            if (abi != EXPECTED_ABI_VERSION)
-                throw new InvalidOperationException($"nanocell_ffi ABI 版本不匹配：期望 {EXPECTED_ABI_VERSION}，实际 {abi}");
+            try
+            {
+                uint abi = NativeMethods.AbiVersion();
+                if (abi != EXPECTED_ABI_VERSION)
+                    throw new InvalidOperationException($"nanocell_ffi ABI 版本不匹配：期望 {EXPECTED_ABI_VERSION}，实际 {abi}");
 
-            string resolved = LoadedPath ?? PreferredLibraryPath ?? PlatformLibraryFileName;
-            Instance = new NanocellNative(resolved);
-            return Instance;
+                string resolved = LoadedPath ?? PreferredLibraryPath ?? PlatformLibraryFileName;
+                Instance = new NanocellNative(resolved);
+                return Instance;
+            }
+            catch
+            {
+                if (LoadedHandle == 0)
+                    PreferredLibraryPath = null;
+                throw;
+            }
         }
     }
 
