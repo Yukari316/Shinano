@@ -1,12 +1,91 @@
 #!/bin/sh
 # 生成发布包：artifacts/release/shinano-<版本>-win-x64.zip 与 shinano-<版本>-linux-x64.tar.gz。
 # 每个包自带运行时，只含目标平台的原生库；目录为 host/（宿主与工具）、monitor/、bundled-plugins/（插件包 zip）、scripts/。
-# 需要 .NET SDK、pnpm、zip 与 tar。版本号取自 Directory.Build.props。用法：build/pack.sh [rid ...]
+# 需要 .NET SDK、Node.js、pnpm、zip 与 tar。版本号取自 Directory.Build.props。用法：build/pack.sh [rid ...]
+# 发布打包会调用同级相对路径 ../nanocell（或 SHINANO_NANOCELL_DIR）自带的 scripts/build-ffi.mjs 与
+# scripts/package-toolbox.mjs，并按目标平台整理 nanocell_ffi 动态库与 L2 wasm 资产到 host/；
+# Shinano 打包脚本不包含 nanocell 的构建细节，插件包本身继续保持平台无关、不含 runtimes/。
+# 可选环境变量：SHINANO_NANOCELL_DIR、SHINANO_NANOCELL_LINUX_GLIBC（如 2.28）。
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+nanocell=${SHINANO_NANOCELL_DIR:-"$(dirname -- "$repo")/nanocell"}
+nanocell_linux_glibc=${SHINANO_NANOCELL_LINUX_GLIBC:-""}
 release="$repo/artifacts/release"
 work="$release/work"
 runtimes=${*:-win-x64 linux-x64}
+
+build_nanocell_toolbox() {
+    stage_dir="$1"
+    script="$nanocell/scripts/package-toolbox.mjs"
+    if [ ! -f "$script" ]; then
+        echo "错误：未找到 nanocell 工具箱脚本：$script（请确认相对路径 ../nanocell 或设置 SHINANO_NANOCELL_DIR）" >&2
+        exit 1
+    fi
+
+    node "$script" --out-dir "$stage_dir"
+    wasm_dir=""
+    for dir in "$stage_dir"/nanocell-l2-toolbox-*/wasm; do
+        if [ -d "$dir" ]; then
+            wasm_dir="$dir"
+            break
+        fi
+    done
+    if [ -z "$wasm_dir" ]; then
+        echo "错误：nanocell package-toolbox.mjs 未在 $stage_dir 中产出 wasm/ 目录" >&2
+        exit 1
+    fi
+    nanocell_toolbox_wasm="$wasm_dir"
+}
+
+stage_nanocell_for_rid() {
+    rid="$1"
+    ffi_stage_dir="$2"
+    host_dir="$3"
+    script="$nanocell/scripts/build-ffi.mjs"
+    if [ ! -f "$script" ]; then
+        echo "错误：未找到 nanocell FFI 构建脚本：$script（请确认相对路径 ../nanocell 或设置 SHINANO_NANOCELL_DIR）" >&2
+        exit 1
+    fi
+
+    is_linux=0
+    case "$rid" in
+        win-x64)     rust_target="x86_64-pc-windows-msvc";    platform_tag="win32-x64-msvc";   lib_name="nanocell_ffi.dll" ;;
+        win-arm64)   rust_target="aarch64-pc-windows-msvc";   platform_tag="win32-arm64-msvc"; lib_name="nanocell_ffi.dll" ;;
+        linux-x64)   rust_target="x86_64-unknown-linux-gnu";  platform_tag="linux-x64-gnu";    lib_name="libnanocell_ffi.so"; is_linux=1 ;;
+        linux-arm64) rust_target="aarch64-unknown-linux-gnu"; platform_tag="linux-arm64-gnu";  lib_name="libnanocell_ffi.so"; is_linux=1 ;;
+        osx-x64)     rust_target="x86_64-apple-darwin";       platform_tag="darwin-x64";       lib_name="libnanocell_ffi.dylib" ;;
+        osx-arm64)   rust_target="aarch64-apple-darwin";      platform_tag="darwin-arm64";     lib_name="libnanocell_ffi.dylib" ;;
+        *)
+            echo "错误：不支持的目标平台 RID（无法映射到 nanocell build-ffi target）：$rid" >&2
+            exit 1
+            ;;
+    esac
+
+    if [ "$is_linux" -eq 1 ] && [ -n "$nanocell_linux_glibc" ]; then
+        node "$script" --target "$rust_target" --out-dir "$ffi_stage_dir" --glibc "$nanocell_linux_glibc"
+    else
+        node "$script" --target "$rust_target" --out-dir "$ffi_stage_dir"
+    fi
+
+    lib_path=""
+    for candidate in "$ffi_stage_dir"/nanocell-ffi-*-"$platform_tag"/lib/"$lib_name"; do
+        if [ -f "$candidate" ]; then
+            lib_path="$candidate"
+            break
+        fi
+    done
+    if [ -z "$lib_path" ]; then
+        echo "错误：nanocell build-ffi.mjs 未在 $ffi_stage_dir 中产出 $rid 所需的 $lib_name" >&2
+        exit 1
+    fi
+
+    cp "$lib_path" "$host_dir/$lib_name"
+    echo "已整理 $rid 原生库：$lib_name"
+
+    mkdir -p "$host_dir/nanocell-wasm"
+    cp "$nanocell_toolbox_wasm"/*.wasm "$host_dir/nanocell-wasm/"
+    echo "已整理 $rid L2 Wasm 资产到 host/nanocell-wasm/"
+}
 
 version=$(dotnet msbuild "$repo/src/Shinano.Host/Shinano.Host.csproj" -getProperty:Version | tr -d '[:space:]')
 echo "Shinano $version"
@@ -31,12 +110,17 @@ for project in "$repo"/plugins/*/*.csproj; do
     (cd "$output" && zip -qr "$work/bundled-plugins/$id.zip" . -x 'runtimes/*')
 done
 
+nanocell_stage="$work/nanocell"
+nanocell_ffi_stage="$nanocell_stage/ffi"
+build_nanocell_toolbox "$nanocell_stage/toolbox"
+
 for rid in $runtimes; do
     name="shinano-$version-$rid"
     package="$work/$name"
     # 工具先于宿主发布到同一目录：两者共用运行时文件，重叠的程序集以宿主（含 ASP.NET Core 框架）的版本为准。
     dotnet publish "$repo/src/Shinano.Tool/Shinano.Tool.csproj" -c Release -r "$rid" --self-contained -o "$package/host"
     dotnet publish "$repo/src/Shinano.Host/Shinano.Host.csproj" -c Release -r "$rid" --self-contained -o "$package/host"
+    stage_nanocell_for_rid "$rid" "$nanocell_ffi_stage" "$package/host"
     dotnet publish "$repo/src/Shinano.Monitor/Shinano.Monitor.csproj" -c Release -r "$rid" --self-contained -o "$package/monitor"
     cp -R "$work/bundled-plugins" "$package/bundled-plugins"
     cp -R "$repo/scripts" "$package/scripts"

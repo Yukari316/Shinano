@@ -1,15 +1,90 @@
 #Requires -Version 7.0
 # 生成发布包：artifacts/release/shinano-<版本>-win-x64.zip 与 shinano-<版本>-linux-x64.tar.gz。
 # 每个包自带运行时，只含目标平台的原生库；目录为 host/（宿主与工具）、monitor/、bundled-plugins/（插件包 zip）、scripts/。
-# 需要 .NET SDK 与 pnpm。版本号取自 Directory.Build.props。
+# 需要 .NET SDK、Node.js 与 pnpm。版本号取自 Directory.Build.props。
+# 发布打包会调用同级相对路径 ../nanocell（或 -NanocellDir）自带的 scripts/build-ffi.mjs 与
+# scripts/package-toolbox.mjs，并按目标平台整理 nanocell_ffi 动态库与 L2 wasm 资产到 host/；
+# Shinano 打包脚本不包含 nanocell 的构建细节，插件包本身继续保持平台无关、不含 runtimes/。
 param(
-    [string[]] $Runtime = @('win-x64', 'linux-x64')
+    [string[]] $Runtime = @('win-x64', 'linux-x64'),
+    [string]   $NanocellDir = '',
+    [string]   $NanocellLinuxGlibc = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+$nanocell = if ([string]::IsNullOrWhiteSpace($NanocellDir)) { Join-Path (Split-Path -Parent $repo) 'nanocell' } else { $NanocellDir }
 $release = Join-Path $repo 'artifacts/release'
 $work = Join-Path $release 'work'
+
+function Get-NanocellTargetSpec([string] $rid) {
+    switch ($rid) {
+        'win-x64'     { return @{ Target = 'x86_64-pc-windows-msvc';     PlatformTag = 'win32-x64-msvc';   LibName = 'nanocell_ffi.dll';      IsLinux = $false } }
+        'win-arm64'   { return @{ Target = 'aarch64-pc-windows-msvc';    PlatformTag = 'win32-arm64-msvc'; LibName = 'nanocell_ffi.dll';      IsLinux = $false } }
+        'linux-x64'   { return @{ Target = 'x86_64-unknown-linux-gnu';   PlatformTag = 'linux-x64-gnu';    LibName = 'libnanocell_ffi.so';    IsLinux = $true } }
+        'linux-arm64' { return @{ Target = 'aarch64-unknown-linux-gnu';  PlatformTag = 'linux-arm64-gnu';  LibName = 'libnanocell_ffi.so';    IsLinux = $true } }
+        'osx-x64'     { return @{ Target = 'x86_64-apple-darwin';        PlatformTag = 'darwin-x64';       LibName = 'libnanocell_ffi.dylib'; IsLinux = $false } }
+        'osx-arm64'   { return @{ Target = 'aarch64-apple-darwin';       PlatformTag = 'darwin-arm64';     LibName = 'libnanocell_ffi.dylib'; IsLinux = $false } }
+        default       { throw "不支持的目标平台 RID（无法映射到 nanocell build-ffi target）：$rid" }
+    }
+}
+
+function Build-NanocellToolbox([string] $nanocellRoot, [string] $stageDir) {
+    $script = Join-Path $nanocellRoot 'scripts/package-toolbox.mjs'
+    if (-not (Test-Path $script)) {
+        throw "未找到 nanocell 工具箱脚本：$script（请确认相对路径 ../nanocell 或通过 -NanocellDir 指定）"
+    }
+
+    # 重定向到宿主控制台，避免外部进程 stdout 混入 PowerShell 函数返回值。
+    Invoke-Native node $script --out-dir $stageDir | Out-Host
+    $wasmDir = Get-ChildItem $stageDir -Directory -Filter 'nanocell-l2-toolbox-*' |
+        ForEach-Object { Join-Path $_.FullName 'wasm' } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+    if (-not $wasmDir) {
+        throw "nanocell package-toolbox.mjs 未在 $stageDir 中产出 wasm/ 目录"
+    }
+
+    return [string]$wasmDir
+}
+
+function Stage-NanocellForRid([string] $nanocellRoot, [string] $rid, [string] $ffiStageDir, [string] $toolboxWasmDir, [string] $hostDir, [string] $linuxGlibc) {
+    $script = Join-Path $nanocellRoot 'scripts/build-ffi.mjs'
+    if (-not (Test-Path $script)) {
+        throw "未找到 nanocell FFI 构建脚本：$script（请确认相对路径 ../nanocell 或通过 -NanocellDir 指定）"
+    }
+
+    $spec = Get-NanocellTargetSpec $rid
+    $buildArgs = @($script, '--target', $spec.Target, '--out-dir', $ffiStageDir)
+    if ($spec.IsLinux -and -not [string]::IsNullOrWhiteSpace($linuxGlibc)) {
+        $buildArgs += @('--glibc', $linuxGlibc)
+    }
+
+    Invoke-Native node @buildArgs | Out-Host
+
+    $libPath = Get-ChildItem $ffiStageDir -Directory -Filter "nanocell-ffi-*-$($spec.PlatformTag)" |
+        ForEach-Object { Join-Path $_.FullName "lib/$($spec.LibName)" } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+    if (-not $libPath) {
+        throw "nanocell build-ffi.mjs 未在 $ffiStageDir 中产出 $rid 所需的 $($spec.LibName)"
+    }
+
+    Copy-Item $libPath (Join-Path $hostDir $spec.LibName) -Force
+    Write-Host "已整理 $rid 原生库：$($spec.LibName)（$([math]::Round((Get-Item $libPath).Length / 1MB, 1)) MiB）"
+
+    $wasmFiles = @(Get-ChildItem -LiteralPath $toolboxWasmDir -Filter '*.wasm' -File)
+    if ($wasmFiles.Count -eq 0) {
+        throw "未在 $toolboxWasmDir 中找到任何 L2 .wasm 资产"
+    }
+
+    $wasmDest = Join-Path $hostDir 'nanocell-wasm'
+    New-Item -ItemType Directory -Force $wasmDest | Out-Null
+    foreach ($file in $wasmFiles) {
+        Copy-Item $file.FullName (Join-Path $wasmDest $file.Name) -Force
+    }
+    Write-Host "已整理 $rid L2 Wasm 资产到 host/nanocell-wasm/（共 $($wasmFiles.Count) 个组件）"
+}
 
 # pnpm 等命令可能是 PowerShell 脚本形式的垫片，参数必须以变量展开传递，不能传数组表达式。
 function Invoke-Native {
@@ -70,12 +145,17 @@ foreach ($project in Get-ChildItem (Join-Path $repo 'plugins') -Filter '*.csproj
     Remove-Item $content -Recurse -Force
 }
 
+$nanocellStage = Join-Path $work 'nanocell'
+$nanocellFfiStage = Join-Path $nanocellStage 'ffi'
+$nanocellToolboxWasm = Build-NanocellToolbox $nanocell (Join-Path $nanocellStage 'toolbox')
+
 foreach ($rid in $Runtime) {
     $name = "shinano-$version-$rid"
     $package = Join-Path $work $name
     # 工具先于宿主发布到同一目录：两者共用运行时文件，重叠的程序集以宿主（含 ASP.NET Core 框架）的版本为准。
     Invoke-Native dotnet publish (Join-Path $repo 'src/Shinano.Tool/Shinano.Tool.csproj') -c Release -r $rid --self-contained -o (Join-Path $package 'host')
     Invoke-Native dotnet publish (Join-Path $repo 'src/Shinano.Host/Shinano.Host.csproj') -c Release -r $rid --self-contained -o (Join-Path $package 'host')
+    Stage-NanocellForRid $nanocell $rid $nanocellFfiStage $nanocellToolboxWasm (Join-Path $package 'host') $NanocellLinuxGlibc
     Invoke-Native dotnet publish (Join-Path $repo 'src/Shinano.Monitor/Shinano.Monitor.csproj') -c Release -r $rid --self-contained -o (Join-Path $package 'monitor')
     Copy-Item $plugins (Join-Path $package 'bundled-plugins') -Recurse
     Copy-Item (Join-Path $repo 'scripts') (Join-Path $package 'scripts') -Recurse

@@ -20,7 +20,7 @@
   - `web/AGENTS.md`：Web 管理面板监听/HTTPS、Token/Cookie 会话、敏感配置、实时日志侧栏、外观与局部滚动布局。
 - 其余目录：`src/Shinano.Framework`（插件契约，宿主与插件共享）、`tests/`（测试与测试用插件）、`build/`（发布打包）、`scripts/`（运维脚本入口）。
 - 术语见根目录 `GLOSSARY.md`；部署与插件开发说明见 `README.md` 与 `docs/`。
-- Sora 源码仓库在 `../Sora`（在 Shinano 任务中仅供只读查阅）；旧项目 `../Skadi` 只用于理解旧行为。
+- Sora 源码仓库在 `../Sora`（在 Shinano 任务中仅供只读查阅）；nanocell 源码仓库在 `../nanocell`（本地开发按相对路径引用其产物，发布打包调用其 `scripts/build-ffi.mjs` 与 `scripts/package-toolbox.mjs` 并整理各平台产物）；旧项目 `../Skadi` 只用于理解旧行为。
 - 工作在多台电脑间切换，文档与配置示例中的本机路径一律使用相对本仓库根目录的路径，不写绝对路径。
 
 ## 构建、测试与运行
