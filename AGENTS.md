@@ -77,7 +77,7 @@
 ## 全仓高频硬规则
 
 ### 技术栈、插件与权限
-- ASP.NET Core + .NET 10 同进程托管 Bot、管理 API 与前端（Autofac 管理依赖），支持 Windows 和 Linux。Sora 通过 NuGet 引用 `HoshikawaKaguya.Sora` 与 `HoshikawaKaguya.Sora.Adapter.Milky`（基线 3.2.0，升级前核实发布版本并由用户确认），不引用本地 Sora 开发工程；Milky 协议单进程单账号（`self_id`），开发端不报告自身消息。
+- ASP.NET Core + .NET 10 同进程托管 Bot、管理 API 与前端（Autofac 管理依赖），支持 Windows 和 Linux。Sora 通过 NuGet 引用 `HoshikawaKaguya.Sora` 与 `HoshikawaKaguya.Sora.Adapter.Milky`（基线 3.3.0，升级前核实发布版本并由用户确认），不引用本地 Sora 开发工程；Milky 协议单进程单账号（`self_id`），开发端不报告自身消息。
 - 主工程不内置业务功能；业务划分为 9 个插件（`Qa`、`Bilibili`、`ImageSearch`、`Hso`、`Entertainment`、`Cheru`、`OnlineCheck`、`NB2Bridge`、`Gemini`）及共享库 `ImageSources`。插件默认不启用，使能由宿主经 Sora 程序集登记统一控制，处理器内不重复判断使能标志；后台任务通过宿主调度器登记，插件不得自建不受管理的定时器。
 - Super User 权限不启用已停用插件、不绕过 IM 角色限制：插件指令在 Sora 声明为 Member 级，用宿主 `[RequirePermission(MemberRole)]` 先放行 Super User 再在群聊检 IM 角色（私聊要求高于 Member 时非 Super User 一律拒绝且不回复）；仅限 Super User 的指令用 Sora 原生 `SuperUserOnly`。
 

@@ -4,9 +4,9 @@
     </PropertyGroup>
     <ItemGroup>
         <!-- Bot -->
-        <PackageVersion Include="HoshikawaKaguya.Sora" Version="3.2.0"/>
-        <PackageVersion Include="HoshikawaKaguya.Sora.Command" Version="3.2.0"/>
-        <PackageVersion Include="HoshikawaKaguya.Sora.Adapter.Milky" Version="3.2.0"/>
+        <PackageVersion Include="HoshikawaKaguya.Sora" Version="3.3.0"/>
+        <PackageVersion Include="HoshikawaKaguya.Sora.Command" Version="3.3.0"/>
+        <PackageVersion Include="HoshikawaKaguya.Sora.Adapter.Milky" Version="3.3.0"/>
         <PackageVersion Include="Autofac" Version="9.3.4"/>
         <!-- Hosting -->
         <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.13"/>
