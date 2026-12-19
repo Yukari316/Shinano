@@ -90,6 +90,51 @@ internal sealed class PluginChatArchive : IPluginChatArchive
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<PluginChatMessage>> QueryPrivateMessagesAsync(PrivateChatQuery query, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        long selfId = _bot.SelfId;
+        if (selfId == 0 || query.Limit <= 0) return [];
+
+        IReadOnlyList<ChatMessageRecord> rows = await _infrastructure.ChatArchive.QueryPrivateMessagesAsync(
+            selfId,
+            query.FriendUserId,
+            excludeSenderId: query.ExcludeBotMessages ? selfId : null,
+            query.ExcludeMessageId,
+            query.After is { } after ? (after.SentAt, after.RowId) : null,
+            query.Before is { } before ? (before.SentAt, before.RowId) : null,
+            query.From,
+            query.To,
+            query.Limit,
+            query.TakeLatest,
+            cancellationToken);
+        return [.. rows.Select(ToPluginMessage)];
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<PluginChatMessage>> GetPrivateMessagesAroundAsync(
+        long              friendUserId,
+        long              anchorMessageId,
+        int               beforeCount,
+        int               afterCount,
+        bool              excludeBotMessages,
+        CancellationToken cancellationToken)
+    {
+        long selfId = _bot.SelfId;
+        if (selfId == 0) return [];
+
+        IReadOnlyList<ChatMessageRecord> rows = await _infrastructure.ChatArchive.GetPrivateMessagesAroundAsync(
+            selfId,
+            friendUserId,
+            anchorMessageId,
+            Math.Max(0, beforeCount),
+            Math.Max(0, afterCount),
+            excludeSenderId: excludeBotMessages ? selfId : null,
+            cancellationToken);
+        return [.. rows.Select(ToPluginMessage)];
+    }
+
+    /// <inheritdoc />
     public async Task<PluginChatMediaStream?> OpenMediaAsync(long mediaId, CancellationToken cancellationToken)
     {
         if (mediaId <= 0 || !_infrastructure.StorageAvailability.IsAvailable) return null;

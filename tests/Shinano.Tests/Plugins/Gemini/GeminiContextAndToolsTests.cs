@@ -891,6 +891,37 @@ public sealed class GeminiContextAndToolsTests
             return Task.FromResult(match);
         }
 
+        public Task<IReadOnlyList<PluginChatMessage>> QueryPrivateMessagesAsync(PrivateChatQuery query, CancellationToken cancellationToken) =>
+            QueryGroupMessagesAsync(
+                new GroupChatQuery
+                {
+                    GroupId            = query.FriendUserId,
+                    ExcludeBotMessages = query.ExcludeBotMessages,
+                    ExcludeMessageId   = query.ExcludeMessageId,
+                    After              = query.After,
+                    Before             = query.Before,
+                    From               = query.From,
+                    To                 = query.To,
+                    Limit              = query.Limit,
+                    TakeLatest         = query.TakeLatest
+                },
+                cancellationToken);
+
+        public Task<IReadOnlyList<PluginChatMessage>> GetPrivateMessagesAroundAsync(
+            long              friendUserId,
+            long              anchorMessageId,
+            int               beforeCount,
+            int               afterCount,
+            bool              excludeBotMessages,
+            CancellationToken cancellationToken) =>
+            GetGroupMessagesAroundAsync(
+                friendUserId,
+                anchorMessageId,
+                beforeCount,
+                afterCount,
+                excludeBotMessages,
+                cancellationToken);
+
         public Task<PluginChatMediaStream?> OpenMediaAsync(long mediaId, CancellationToken cancellationToken)
         {
             if (!_media.TryGetValue(mediaId, out byte[]? bytes))

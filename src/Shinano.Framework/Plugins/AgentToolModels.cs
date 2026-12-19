@@ -87,6 +87,19 @@ public sealed class AgentToolImage
     public required byte[] Data { get; init; }
 }
 
+/// <summary>工具返回给模型或沙箱工作区消费的通用多模态媒体附件（音频、视频、文档或二进制文件）。</summary>
+public sealed class AgentToolMedia
+{
+    /// <summary>媒体 MIME 类型（如 <c>audio/wav</c>、<c>application/pdf</c>、<c>video/mp4</c>）。</summary>
+    public required string MediaType { get; init; }
+
+    /// <summary>可选原始文件名。</summary>
+    public string? FileName { get; init; }
+
+    /// <summary>原始媒体字节。</summary>
+    public required byte[] Data { get; init; }
+}
+
 /// <summary>Agent 工具单次执行的返回结果。</summary>
 public sealed class AgentToolResult
 {
@@ -96,15 +109,22 @@ public sealed class AgentToolResult
     /// <summary>可选的附带图片列表（如历史聊天图片）。</summary>
     public IReadOnlyList<AgentToolImage> Images { get; init; } = [];
 
+    /// <summary>可选的通用多模态媒体附件列表（音频、视频、文档或文件）。</summary>
+    public IReadOnlyList<AgentToolMedia> Media { get; init; } = [];
+
     /// <summary>是否代表工具执行失败或拒绝。</summary>
     public bool IsError { get; init; }
 
     /// <summary>构造成功结果。</summary>
-    public static AgentToolResult Success(string text, IReadOnlyList<AgentToolImage>? images = null) =>
+    public static AgentToolResult Success(
+        string                         text,
+        IReadOnlyList<AgentToolImage>? images = null,
+        IReadOnlyList<AgentToolMedia>? media  = null) =>
         new()
         {
             Text    = text,
             Images  = images ?? [],
+            Media   = media ?? [],
             IsError = false
         };
 

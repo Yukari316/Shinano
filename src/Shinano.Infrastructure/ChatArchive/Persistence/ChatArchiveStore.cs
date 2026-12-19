@@ -134,9 +134,132 @@ public sealed class ChatArchiveStore
     /// 按条件查询群聊归档消息，结果统一按时间升序（<c>sent_at ASC, id ASC</c>）返回。
     /// 当 <paramref name="takeLatest" /> 为 true 时先按时间降序截取最新 <paramref name="limit" /> 条再反转。
     /// </summary>
-    public async Task<IReadOnlyList<ChatMessageRecord>> QueryGroupMessagesAsync(
+    public Task<IReadOnlyList<ChatMessageRecord>> QueryGroupMessagesAsync(
         long                                     selfId,
         long                                     groupId,
+        long?                                    senderId,
+        long?                                    excludeSenderId,
+        long?                                    excludeMessageId,
+        (DateTimeOffset SentAt, long RowId)?     after,
+        (DateTimeOffset SentAt, long RowId)?     before,
+        DateTimeOffset?                          from,
+        DateTimeOffset?                          to,
+        int                                      limit,
+        bool                                     takeLatest,
+        CancellationToken                        cancellationToken) =>
+        QueryConversationMessagesAsync(
+            selfId,
+            ChatConversationType.Group,
+            groupId,
+            senderId,
+            excludeSenderId,
+            excludeMessageId,
+            after,
+            before,
+            from,
+            to,
+            limit,
+            takeLatest,
+            cancellationToken);
+
+    /// <summary>
+    /// 按条件查询好友私聊归档消息，结果统一按时间升序（<c>sent_at ASC, id ASC</c>）返回。
+    /// </summary>
+    public Task<IReadOnlyList<ChatMessageRecord>> QueryPrivateMessagesAsync(
+        long                                     selfId,
+        long                                     friendUserId,
+        long?                                    excludeSenderId,
+        long?                                    excludeMessageId,
+        (DateTimeOffset SentAt, long RowId)?     after,
+        (DateTimeOffset SentAt, long RowId)?     before,
+        DateTimeOffset?                          from,
+        DateTimeOffset?                          to,
+        int                                      limit,
+        bool                                     takeLatest,
+        CancellationToken                        cancellationToken) =>
+        QueryConversationMessagesAsync(
+            selfId,
+            ChatConversationType.Friend,
+            friendUserId,
+            senderId: null,
+            excludeSenderId,
+            excludeMessageId,
+            after,
+            before,
+            from,
+            to,
+            limit,
+            takeLatest,
+            cancellationToken);
+
+    /// <summary>查询指定成员在群聊中最新的一条已归档消息；不存在时返回 null。</summary>
+    public async Task<ChatMessageRecord?> FindLatestGroupMessageAsync(
+        long              selfId,
+        long              groupId,
+        long              senderId,
+        long?             excludeMessageId,
+        CancellationToken cancellationToken)
+    {
+        short groupType = (short)ChatConversationType.Group;
+        ISugarQueryable<ChatMessageRecord> query = _database.Account(selfId)
+                                                            .Queryable<ChatMessageRecord>()
+                                                            .Where(row => row.ConversationType == groupType
+                                                                          && row.ConversationId == groupId
+                                                                          && row.SenderId == senderId);
+        if (excludeMessageId is { } excludedMessage)
+            query = query.Where(row => row.MessageId != excludedMessage);
+
+        return await query.OrderBy(row => row.SentAt, OrderByType.Desc)
+                          .OrderBy(row => row.Id, OrderByType.Desc)
+                          .FirstAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// 按协议消息 ID 定位群聊锚点并拉取其前后上下文（按时间升序返回）；锚点不存在时返回空列表。
+    /// </summary>
+    public Task<IReadOnlyList<ChatMessageRecord>> GetGroupMessagesAroundAsync(
+        long              selfId,
+        long              groupId,
+        long              anchorMessageId,
+        int               beforeCount,
+        int               afterCount,
+        long?             excludeSenderId,
+        CancellationToken cancellationToken) =>
+        GetConversationMessagesAroundAsync(
+            selfId,
+            ChatConversationType.Group,
+            groupId,
+            anchorMessageId,
+            beforeCount,
+            afterCount,
+            excludeSenderId,
+            cancellationToken);
+
+    /// <summary>
+    /// 按协议消息 ID 定位好友私聊锚点并拉取其前后上下文（按时间升序返回）；锚点不存在时返回空列表。
+    /// </summary>
+    public Task<IReadOnlyList<ChatMessageRecord>> GetPrivateMessagesAroundAsync(
+        long              selfId,
+        long              friendUserId,
+        long              anchorMessageId,
+        int               beforeCount,
+        int               afterCount,
+        long?             excludeSenderId,
+        CancellationToken cancellationToken) =>
+        GetConversationMessagesAroundAsync(
+            selfId,
+            ChatConversationType.Friend,
+            friendUserId,
+            anchorMessageId,
+            beforeCount,
+            afterCount,
+            excludeSenderId,
+            cancellationToken);
+
+    private async Task<IReadOnlyList<ChatMessageRecord>> QueryConversationMessagesAsync(
+        long                                     selfId,
+        ChatConversationType                     conversationType,
+        long                                     conversationId,
         long?                                    senderId,
         long?                                    excludeSenderId,
         long?                                    excludeMessageId,
@@ -150,10 +273,10 @@ public sealed class ChatArchiveStore
     {
         if (limit <= 0) return [];
 
-        short groupType = (short)ChatConversationType.Group;
+        short type = (short)conversationType;
         ISugarQueryable<ChatMessageRecord> query = _database.Account(selfId)
                                                             .Queryable<ChatMessageRecord>()
-                                                            .Where(row => row.ConversationType == groupType && row.ConversationId == groupId);
+                                                            .Where(row => row.ConversationType == type && row.ConversationId == conversationId);
         if (senderId is { } targetSender)
             query = query.Where(row => row.SenderId == targetSender);
         if (excludeSenderId is { } excludedSender)
@@ -195,45 +318,21 @@ public sealed class ChatArchiveStore
                           .ToListAsync(cancellationToken);
     }
 
-    /// <summary>查询指定成员在群聊中最新的一条已归档消息；不存在时返回 null。</summary>
-    public async Task<ChatMessageRecord?> FindLatestGroupMessageAsync(
-        long              selfId,
-        long              groupId,
-        long              senderId,
-        long?             excludeMessageId,
-        CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<ChatMessageRecord>> GetConversationMessagesAroundAsync(
+        long                 selfId,
+        ChatConversationType conversationType,
+        long                 conversationId,
+        long                 anchorMessageId,
+        int                  beforeCount,
+        int                  afterCount,
+        long?                excludeSenderId,
+        CancellationToken    cancellationToken)
     {
-        short groupType = (short)ChatConversationType.Group;
-        ISugarQueryable<ChatMessageRecord> query = _database.Account(selfId)
-                                                            .Queryable<ChatMessageRecord>()
-                                                            .Where(row => row.ConversationType == groupType
-                                                                          && row.ConversationId == groupId
-                                                                          && row.SenderId == senderId);
-        if (excludeMessageId is { } excludedMessage)
-            query = query.Where(row => row.MessageId != excludedMessage);
-
-        return await query.OrderBy(row => row.SentAt, OrderByType.Desc)
-                          .OrderBy(row => row.Id, OrderByType.Desc)
-                          .FirstAsync(cancellationToken);
-    }
-
-    /// <summary>
-    /// 按协议消息 ID 定位锚点并拉取其前后上下文（按时间升序返回）；锚点不存在时返回空列表。
-    /// </summary>
-    public async Task<IReadOnlyList<ChatMessageRecord>> GetGroupMessagesAroundAsync(
-        long              selfId,
-        long              groupId,
-        long              anchorMessageId,
-        int               beforeCount,
-        int               afterCount,
-        long?             excludeSenderId,
-        CancellationToken cancellationToken)
-    {
-        short groupType = (short)ChatConversationType.Group;
+        short type = (short)conversationType;
         SqlSugarScope db = _database.Account(selfId);
         ChatMessageRecord? anchor = await db.Queryable<ChatMessageRecord>()
-                                            .Where(row => row.ConversationType == groupType
-                                                          && row.ConversationId == groupId
+                                            .Where(row => row.ConversationType == type
+                                                          && row.ConversationId == conversationId
                                                           && row.MessageId == anchorMessageId)
                                             .OrderBy(row => row.SentAt, OrderByType.Desc)
                                             .OrderBy(row => row.Id, OrderByType.Desc)
@@ -241,9 +340,10 @@ public sealed class ChatArchiveStore
         if (anchor is null) return [];
 
         IReadOnlyList<ChatMessageRecord> before = beforeCount > 0
-            ? await QueryGroupMessagesAsync(
+            ? await QueryConversationMessagesAsync(
                 selfId,
-                groupId,
+                conversationType,
+                conversationId,
                 senderId: null,
                 excludeSenderId,
                 excludeMessageId: null,
@@ -257,9 +357,10 @@ public sealed class ChatArchiveStore
             : [];
 
         IReadOnlyList<ChatMessageRecord> after = afterCount > 0
-            ? await QueryGroupMessagesAsync(
+            ? await QueryConversationMessagesAsync(
                 selfId,
-                groupId,
+                conversationType,
+                conversationId,
                 senderId: null,
                 excludeSenderId,
                 excludeMessageId: null,
