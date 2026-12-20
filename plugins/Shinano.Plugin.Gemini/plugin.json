@@ -1,7 +1,7 @@
 {
   "id": "gemini",
   "name": "Gemini",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "使用 Google Gemini 模型进行群聊与好友私聊多轮多模态对话，支持 PTC 沙箱运行时、多媒体收发与语音合成",
   "entryAssembly": "Shinano.Plugin.Gemini.dll",
   "bucketPurposes": ["gemini-artifacts"],
