@@ -29,10 +29,10 @@ public sealed class NanocellNative : IDisposable
     };
 
     // 静态常驻委托与预封送函数指针：避免重复分配 thunk，同时确保永不被 GC 回收。
-    private static readonly PtcCallbackDelegate    PtcCallbackHandler    = OnPtcCallback;
-    private static readonly StagedCallbackDelegate StagedCallbackHandler = OnStagedCallback;
-    private static readonly nint                   PtcCallbackPointer    = Marshal.GetFunctionPointerForDelegate(PtcCallbackHandler);
-    private static readonly nint                   StagedCallbackPointer = Marshal.GetFunctionPointerForDelegate(StagedCallbackHandler);
+    private static readonly PtcCallbackExDelegate    PtcCallbackHandler    = OnPtcCallbackEx;
+    private static readonly StagedCallbackExDelegate StagedCallbackHandler = OnStagedCallbackEx;
+    private static readonly nint                     PtcCallbackPointer    = Marshal.GetFunctionPointerForDelegate(PtcCallbackHandler);
+    private static readonly nint                     StagedCallbackPointer = Marshal.GetFunctionPointerForDelegate(StagedCallbackHandler);
 
     // 进程级回调分发表：以溢出安全的递增 ID（跳过 0 且 TryAdd 防冲突）替代裸 GCHandle，
     // 防止 Rust 脱离执行的后台任务在会话销毁后访问已释放句柄或串话到新会话。
@@ -46,9 +46,10 @@ public sealed class NanocellNative : IDisposable
     static NanocellNative() =>
         NativeLibrary.SetDllImportResolver(typeof(NanocellNative).Assembly, ResolveLibrary);
 
-    private NanocellNative()
-    {
-    }
+    private NanocellNative(NanocellCapabilities capabilities) => Capabilities = capabilities;
+
+    /// <summary>已加载 <c>nanocell_ffi</c> 原生库上报的能力与构建元数据。</summary>
+    public NanocellCapabilities Capabilities { get; }
 
     /// <summary>返回当前平台对应的 <c>nanocell_ffi</c> 动态库文件名。</summary>
     public static string PlatformLibraryFileName =>
@@ -97,7 +98,9 @@ public sealed class NanocellNative : IDisposable
                 if (abi != EXPECTED_ABI_VERSION)
                     throw new InvalidOperationException($"nanocell_ffi ABI 版本不匹配：期望 {EXPECTED_ABI_VERSION}，实际 {abi}");
 
-                Instance = new NanocellNative();
+                NanocellCapabilities capabilities = ConsumeBufferJson<NanocellCapabilities>(NativeMethods.CapabilitiesJson())
+                                                    ?? new NanocellCapabilities { AbiVersion = abi };
+                Instance = new NanocellNative(capabilities);
                 return Instance;
             }
             catch
@@ -184,11 +187,22 @@ public sealed class NanocellNative : IDisposable
         return handle;
     }
 
-    /// <summary>销毁沙箱会话。</summary>
+    /// <summary>查询原生协作式取消令牌是否已被触发（仅限在途 <c>*_ex</c> 回调期间调用）。</summary>
+    internal bool IsCancelRequested(nint cancelToken) =>
+        cancelToken != 0 && NativeMethods.CancelIsRequested(cancelToken) != 0;
+
+    /// <summary>销毁沙箱会话（Rust 侧会先中止全部在途执行并等待回调排空）。</summary>
     public void DestroySession(nint session)
     {
         if (session == 0) return;
         NativeMethods.SessionDestroy(session);
+    }
+
+    /// <summary>向指定会话的全部在途执行与宿主回调发送中止信号。</summary>
+    public void AbortAll(nint session)
+    {
+        if (session == 0) return;
+        NativeMethods.SessionAbortAll(session);
     }
 
     /// <summary>热更新会话网络访问策略。</summary>
@@ -202,26 +216,26 @@ public sealed class NanocellNative : IDisposable
             throw new InvalidOperationException(error ?? "更新沙箱网络策略失败");
     }
 
-    /// <summary>向会话注册 PTC 工具规格。</summary>
-    public void RegisterPtcTools(nint session, IReadOnlyList<NanocellPtcToolSpec> specs)
+    /// <summary>原子替换会话的整张 PTC 工具规格表（传入空集合即清空，避免已停用工具残留在存根中）。</summary>
+    public void ReplacePtcTools(nint session, IReadOnlyList<NanocellPtcToolSpec> specs)
     {
         using PooledBufferWriter json = SerializeJsonPooled(specs);
         ReadOnlySpan<byte> span = json.WrittenSpan;
-        int status = NativeMethods.SessionRegisterPtcTools(session, in MemoryMarshal.GetReference(span), (nuint)span.Length, out NanocellBuffer err);
+        int status = NativeMethods.SessionReplacePtcTools(session, in MemoryMarshal.GetReference(span), (nuint)span.Length, out NanocellBuffer err);
         string? error = ConsumeBufferUtf8OrNull(err);
         if (status != 0)
-            throw new InvalidOperationException(error ?? "注册 PTC 工具失败");
+            throw new InvalidOperationException(error ?? "替换 PTC 工具表失败");
     }
 
-    /// <summary>向会话注册受控外部工具规格。</summary>
-    public void RegisterStagedTools(nint session, IReadOnlyList<NanocellStagedToolSpec> specs)
+    /// <summary>原子替换会话的整张受控外部工具规格表。</summary>
+    public void ReplaceStagedTools(nint session, IReadOnlyList<NanocellStagedToolSpec> specs)
     {
         using PooledBufferWriter json = SerializeJsonPooled(specs);
         ReadOnlySpan<byte> span = json.WrittenSpan;
-        int status = NativeMethods.SessionRegisterStagedTools(session, in MemoryMarshal.GetReference(span), (nuint)span.Length, out NanocellBuffer err);
+        int status = NativeMethods.SessionReplaceStagedTools(session, in MemoryMarshal.GetReference(span), (nuint)span.Length, out NanocellBuffer err);
         string? error = ConsumeBufferUtf8OrNull(err);
         if (status != 0)
-            throw new InvalidOperationException(error ?? "注册受控外部工具失败");
+            throw new InvalidOperationException(error ?? "替换受控外部工具表失败");
     }
 
     /// <summary>登记回调分发器并返回非零唯一句柄 ID（自动跳过 0 并在理论回绕时通过 TryAdd 规避碰撞）。</summary>
@@ -245,12 +259,12 @@ public sealed class NanocellNative : IDisposable
             Dispatchers.TryRemove(dispatcherId, out _);
     }
 
-    /// <summary>安装会话的 PTC 与受控外部工具 C 回调桥接。</summary>
+    /// <summary>安装会话带取消令牌传播的 PTC 与受控外部工具 C 回调桥接。</summary>
     internal void BindCallbacks(nint session, nint callbackContextId)
     {
-        if (NativeMethods.SessionSetPtcHandler(session, PtcCallbackPointer, callbackContextId) != 0)
+        if (NativeMethods.SessionSetPtcHandlerEx(session, PtcCallbackPointer, callbackContextId) != 0)
             throw new InvalidOperationException("绑定沙箱 PTC 回调失败");
-        if (NativeMethods.SessionSetStagedHandler(session, StagedCallbackPointer, callbackContextId) != 0)
+        if (NativeMethods.SessionSetStagedHandlerEx(session, StagedCallbackPointer, callbackContextId) != 0)
             throw new InvalidOperationException("绑定沙箱受控外部工具回调失败");
     }
 
@@ -258,8 +272,8 @@ public sealed class NanocellNative : IDisposable
     internal void ClearCallbacks(nint session)
     {
         if (session == 0) return;
-        NativeMethods.SessionSetPtcHandler(session, 0, 0);
-        NativeMethods.SessionSetStagedHandler(session, 0, 0);
+        NativeMethods.SessionSetPtcHandlerEx(session, 0, 0);
+        NativeMethods.SessionSetStagedHandlerEx(session, 0, 0);
     }
 
     /// <summary>生成指定语言（<c>ts</c> 或 <c>py</c>）的 PTC + 受控外部工具声明存根。</summary>
@@ -372,6 +386,34 @@ public sealed class NanocellNative : IDisposable
             throw new ArgumentException("沙箱 VFS 路径不能为空", nameof(path));
 
         NanocellBuffer outBuf = NativeMethods.SessionVfsRead(session, in MemoryMarshal.GetReference(pathSpan), (nuint)pathSpan.Length, out NanocellBuffer err);
+        string? error = ConsumeBufferUtf8OrNull(err);
+        if (error is not null)
+        {
+            FreeBuffer(outBuf);
+            throw new InvalidOperationException(error);
+        }
+
+        return ConsumeBufferBytes(outBuf);
+    }
+
+    /// <summary>从会话 VFS 指定偏移读取至多 <paramref name="maxLen" /> 字节，避免大文件预览触发整文件拷贝。</summary>
+    public byte[] VfsReadRange(nint session, string path, ulong offset, int maxLen)
+    {
+        using PooledUtf8Text pathBuf = EncodeUtf8Pooled(path);
+        ReadOnlySpan<byte> pathSpan = pathBuf.Span;
+        if (pathSpan.IsEmpty)
+            throw new ArgumentException("沙箱 VFS 路径不能为空", nameof(path));
+        ArgumentOutOfRangeException.ThrowIfNegative(maxLen);
+        if (maxLen == 0)
+            return [];
+
+        NanocellBuffer outBuf = NativeMethods.SessionVfsReadRange(
+            session,
+            in MemoryMarshal.GetReference(pathSpan),
+            (nuint)pathSpan.Length,
+            offset,
+            (nuint)maxLen,
+            out NanocellBuffer err);
         string? error = ConsumeBufferUtf8OrNull(err);
         if (error is not null)
         {
@@ -525,12 +567,13 @@ public sealed class NanocellNative : IDisposable
         }
     }
 
-    private static void OnPtcCallback(
+    private static void OnPtcCallbackEx(
         nint  userData,
         nint  metaJsonPtr,
         nuint metaJsonLen,
         nint  binaryPtr,
         nuint binaryLen,
+        nint  cancelToken,
         nint  replySink)
     {
         if (userData == 0)
@@ -541,6 +584,12 @@ public sealed class NanocellNative : IDisposable
 
         try
         {
+            if (cancelToken != 0 && NativeMethods.CancelIsRequested(cancelToken) != 0)
+            {
+                WriteErrorToSink(replySink, "沙箱 PTC 调用已取消");
+                return;
+            }
+
             if (!Dispatchers.TryGetValue(userData, out NanocellCallbackDispatcher? dispatcher))
             {
                 WriteErrorToSink(replySink, "沙箱会话已关闭，取消执行迟到的工具调用");
@@ -548,8 +597,8 @@ public sealed class NanocellNative : IDisposable
             }
 
             string metaJson = ReadNativeUtf8(metaJsonPtr, metaJsonLen, defaultValue: "{}");
-            // 当前 PTC 工具均消费 JSON 参数，不复制未使用的二进制入参，避免大数组无意义 LOH 分配。
-            NanocellHostToolReply reply = dispatcher.HandlePtc(metaJson, null);
+            // 当前 PTC 工具均消费 JSON 参数并在 Rust 侧配置了 maxBinaryInputBytes=0，不复制未使用的二进制入参。
+            NanocellHostToolReply reply = dispatcher.HandlePtc(metaJson, null, cancelToken);
             dispatcher.Native.WriteReplyToSink(replySink, reply);
         }
         catch (Exception exception)
@@ -558,10 +607,11 @@ public sealed class NanocellNative : IDisposable
         }
     }
 
-    private static void OnStagedCallback(
+    private static void OnStagedCallbackEx(
         nint  userData,
         nint  invocationJsonPtr,
         nuint invocationJsonLen,
+        nint  cancelToken,
         nint  replySink)
     {
         if (userData == 0)
@@ -572,6 +622,12 @@ public sealed class NanocellNative : IDisposable
 
         try
         {
+            if (cancelToken != 0 && NativeMethods.CancelIsRequested(cancelToken) != 0)
+            {
+                WriteErrorToSink(replySink, "受控外部工具调用已取消");
+                return;
+            }
+
             if (!Dispatchers.TryGetValue(userData, out NanocellCallbackDispatcher? dispatcher))
             {
                 WriteErrorToSink(replySink, "沙箱会话已关闭，取消执行迟到的受控外部工具");
@@ -579,7 +635,7 @@ public sealed class NanocellNative : IDisposable
             }
 
             string invJson = ReadNativeUtf8(invocationJsonPtr, invocationJsonLen, defaultValue: "{}");
-            NanocellHostToolReply reply = dispatcher.HandleStaged(invJson);
+            NanocellHostToolReply reply = dispatcher.HandleStaged(invJson, cancelToken);
             dispatcher.Native.WriteReplyToSink(replySink, reply);
         }
         catch (Exception exception)
@@ -833,19 +889,21 @@ public sealed class NanocellNative : IDisposable
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void PtcCallbackDelegate(
+    private delegate void PtcCallbackExDelegate(
         nint  userData,
         nint  metaJsonPtr,
         nuint metaJsonLen,
         nint  binaryPtr,
         nuint binaryLen,
+        nint  cancelToken,
         nint  replySink);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void StagedCallbackDelegate(
+    private delegate void StagedCallbackExDelegate(
         nint  userData,
         nint  invocationJsonPtr,
         nuint invocationJsonLen,
+        nint  cancelToken,
         nint  replySink);
 
     private readonly struct PooledUtf8Text : IDisposable
@@ -930,6 +988,9 @@ public sealed class NanocellNative : IDisposable
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_ffi_abi_version", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern uint AbiVersion();
 
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_ffi_capabilities_json", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern NanocellBuffer CapabilitiesJson();
+
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_buffer_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void BufferFree(NanocellBuffer buf);
 
@@ -969,26 +1030,32 @@ public sealed class NanocellNative : IDisposable
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_abort_destroy", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void AbortDestroy(nint abort);
 
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_cancel_is_requested", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern byte CancelIsRequested(nint token);
+
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_create", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern nint SessionCreate(nint runtime, in byte configJsonPtr, nuint configJsonLen, out NanocellBuffer outError);
 
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_destroy", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void SessionDestroy(nint session);
 
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_abort_all", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int SessionAbortAll(nint session);
+
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_set_network_policy", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int SessionSetNetworkPolicy(nint session, in byte policyJsonPtr, nuint policyJsonLen, out NanocellBuffer outError);
 
-        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_register_ptc_tools", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int SessionRegisterPtcTools(nint session, in byte specsJsonPtr, nuint specsJsonLen, out NanocellBuffer outError);
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_replace_ptc_tools", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int SessionReplacePtcTools(nint session, in byte specsJsonPtr, nuint specsJsonLen, out NanocellBuffer outError);
 
-        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_set_ptc_handler", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int SessionSetPtcHandler(nint session, nint callback, nint userData);
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_set_ptc_handler_ex", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int SessionSetPtcHandlerEx(nint session, nint callback, nint userData);
 
-        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_register_staged_tools", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int SessionRegisterStagedTools(nint session, in byte specsJsonPtr, nuint specsJsonLen, out NanocellBuffer outError);
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_replace_staged_tools", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int SessionReplaceStagedTools(nint session, in byte specsJsonPtr, nuint specsJsonLen, out NanocellBuffer outError);
 
-        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_set_staged_handler", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int SessionSetStagedHandler(nint session, nint callback, nint userData);
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_set_staged_handler_ex", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int SessionSetStagedHandlerEx(nint session, nint callback, nint userData);
 
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_generate_stubs", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern NanocellBuffer SessionGenerateStubs(nint session, in byte langPtr, nuint langLen, out NanocellBuffer outError);
@@ -1041,6 +1108,15 @@ public sealed class NanocellNative : IDisposable
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_vfs_read", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern NanocellBuffer SessionVfsRead(nint session, in byte pathPtr, nuint pathLen, out NanocellBuffer outError);
 
+        [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_vfs_read_range", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern NanocellBuffer SessionVfsReadRange(
+            nint               session,
+            in byte            pathPtr,
+            nuint              pathLen,
+            ulong              offset,
+            nuint              maxLen,
+            out NanocellBuffer outError);
+
         [DllImport(LIBRARY_NAME, EntryPoint = "nanocell_session_vfs_stat", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern NanocellBuffer SessionVfsStat(nint session, in byte pathPtr, nuint pathLen, out NanocellBuffer outError);
 
@@ -1056,6 +1132,6 @@ public sealed class NanocellNative : IDisposable
 internal sealed class NanocellCallbackDispatcher
 {
     public required NanocellNative Native { get; init; }
-    public required Func<string, byte[]?, NanocellHostToolReply> HandlePtc { get; init; }
-    public required Func<string, NanocellHostToolReply> HandleStaged { get; init; }
+    public required Func<string, byte[]?, nint, NanocellHostToolReply> HandlePtc { get; init; }
+    public required Func<string, nint, NanocellHostToolReply> HandleStaged { get; init; }
 }

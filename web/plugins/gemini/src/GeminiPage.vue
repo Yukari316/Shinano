@@ -826,8 +826,16 @@ onBeforeUnmount(() => {
     <section v-if="sandbox" class="flex flex-col gap-3">
       <div class="flex flex-wrap items-center gap-2">
         <h3 class="font-semibold">沙箱与网络策略（nanocell）</h3>
-        <span class="badge badge-xs" :class="sandbox.nativeLibraryFound ? 'badge-success badge-outline' : 'badge-warning'">
-          {{ sandbox.nativeLibraryFound ? '原生库就绪' : '未发现 nanocell_ffi' }}
+        <span
+          class="badge badge-xs"
+          :class="sandbox.nativeLibraryFound ? 'badge-success badge-outline' : 'badge-warning'"
+          :title="sandbox.nativeTarget ? `${sandbox.nativeTarget} (${sandbox.nativeBuildProfile ?? 'unknown'}${sandbox.nativeGitSha ? `, ${sandbox.nativeGitSha.slice(0, 7)}` : ''})` : undefined"
+        >
+          {{
+            sandbox.nativeLibraryFound
+              ? (sandbox.nativeVersion ? `原生库就绪 v${sandbox.nativeVersion}` : '原生库就绪')
+              : '未发现 nanocell_ffi'
+          }}
         </span>
         <span class="badge badge-xs" :class="sandbox.wasmAssetsFound ? 'badge-success badge-outline' : 'badge-ghost'">
           {{ sandbox.wasmAssetsFound ? 'L2 Bash 就绪' : '仅 L1 TS/Py' }}

@@ -101,6 +101,10 @@ export interface SandboxSettings {
   wasmAssetsFound: boolean
   activeSessions: number
   lastError: string | null
+  nativeVersion?: string | null
+  nativeTarget?: string | null
+  nativeBuildProfile?: string | null
+  nativeGitSha?: string | null
 }
 
 export interface SpeechSettings {

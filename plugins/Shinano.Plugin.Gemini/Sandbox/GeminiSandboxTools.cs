@@ -22,9 +22,9 @@ public sealed class GeminiSandboxTools
     /// <summary>操作沙箱虚拟文件系统的工具名。</summary>
     public const string TOOL_SANDBOX_FILES = "gemini_sandbox_files";
 
-    private const int   MAX_RETURN_OUTPUT_CHARS = 16_000;
-    private const int   MAX_READ_TEXT_BYTES     = 256 * 1024;
-    private const ulong MAX_STAT_READ_BYTES     = 4UL * 1024 * 1024;
+    private const int MAX_RETURN_OUTPUT_CHARS = 16_000;
+    private const int MAX_READ_TEXT_BYTES     = 256 * 1024;
+    private const int DEFAULT_PREVIEW_BYTES   = 4096;
 
     private readonly NanocellSessionManager _manager;
 
@@ -134,17 +134,22 @@ public sealed class GeminiSandboxTools
         string summaryJson = JsonSerializer.Serialize(
             new
             {
-                tier            = result.Tier,
-                exitCode        = result.ExitCode,
-                durationMs      = Math.Round(result.DurationMs, 1),
-                timedOut        = result.TimedOut,
-                aborted         = result.Aborted,
-                stdout          = Truncate(result.Stdout, MAX_RETURN_OUTPUT_CHARS),
-                stderr          = Truncate(result.Stderr, MAX_RETURN_OUTPUT_CHARS),
-                stdoutTruncated = result.StdoutTruncated || result.Stdout.Length > MAX_RETURN_OUTPUT_CHARS,
-                stderrTruncated = result.StderrTruncated || result.Stderr.Length > MAX_RETURN_OUTPUT_CHARS,
-                valueJson       = result.ValueJson is not null ? Truncate(result.ValueJson, MAX_RETURN_OUTPUT_CHARS) : null,
-                error           = result.Error,
+                tier                  = result.Tier,
+                exitCode              = result.ExitCode,
+                durationMs            = Math.Round(result.DurationMs, 1),
+                timedOut              = result.TimedOut,
+                aborted               = result.Aborted,
+                stdout                = Truncate(result.Stdout, MAX_RETURN_OUTPUT_CHARS),
+                stderr                = Truncate(result.Stderr, MAX_RETURN_OUTPUT_CHARS),
+                stdoutTruncated       = result.StdoutTruncated || result.Stdout.Length > MAX_RETURN_OUTPUT_CHARS,
+                stderrTruncated       = result.StderrTruncated || result.Stderr.Length > MAX_RETURN_OUTPUT_CHARS,
+                valueJson             = result.ValueJson is not null ? Truncate(result.ValueJson, MAX_RETURN_OUTPUT_CHARS) : null,
+                error                 = result.Error,
+                networkBlockedCount   = result.NetworkBlockedCount,
+                networkBlockedTargets = result.NetworkBlockedTargets,
+                networkBlockedNote    = result.NetworkBlockedCount > 0
+                    ? "部分出站网络请求已被沙箱安全策略拦截，请勿重复请求被拦截地址。"
+                    : null,
                 workFiles,
                 inboxFiles
             });
@@ -219,37 +224,38 @@ public sealed class GeminiSandboxTools
                     NanocellVfsStat st = session.Stat(path);
                     if (!string.Equals(st.Type, "file", StringComparison.OrdinalIgnoreCase))
                         return Task.FromResult(AgentToolResult.Failure($"{path} 不是普通文件"));
-                    if (st.Size > MAX_STAT_READ_BYTES)
-                    {
-                        return Task.FromResult(
-                            AgentToolResult.Success(
-                                JsonSerializer.Serialize(
-                                    new
-                                    {
-                                        path,
-                                        bytes     = st.Size,
-                                        truncated = true,
-                                        note      = "文件超过 4 MiB，跳过整文件加载；请改用 gemini_sandbox_exec 在沙箱内按需分片读取。"
-                                    })));
-                    }
 
-                    byte[] bytes = session.ReadFile(path);
-                    if (bytes.Length > MAX_READ_TEXT_BYTES)
-                    {
-                        string preview = Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 4096));
-                        return Task.FromResult(
-                            AgentToolResult.Success(
-                                JsonSerializer.Serialize(
-                                    new
-                                    {
-                                        path,
-                                        bytes     = bytes.Length,
-                                        truncated = true,
-                                        preview
-                                    })));
-                    }
+                    long? rawOffset = AgentToolArgReader.TryReadInt64(arguments, "offset", allowString: true);
+                    int? rawMaxBytes = AgentToolArgReader.TryReadInt(arguments, "max_bytes", allowString: true);
+                    bool explicitRange = rawOffset is not null || rawMaxBytes is not null;
+                    ulong offset = rawOffset is > 0 ? (ulong)rawOffset.Value : 0UL;
 
-                    return Task.FromResult(AgentToolResult.Success(Encoding.UTF8.GetString(bytes)));
+                    // 未显式指定范围且文件超过单次文本上限时，使用原生范围读只拉取前 4 KiB 预览，避免大文件整文件拷贝。
+                    int readLimit = rawMaxBytes is not null
+                        ? Math.Clamp(rawMaxBytes.Value, 1, MAX_READ_TEXT_BYTES)
+                        : st.Size > MAX_READ_TEXT_BYTES
+                            ? DEFAULT_PREVIEW_BYTES
+                            : MAX_READ_TEXT_BYTES;
+
+                    byte[] slice = session.ReadFileRange(path, offset, readLimit);
+                    bool truncated = offset + (ulong)slice.Length < st.Size;
+                    string decoded = DecodeUtf8Safe(slice, trimIncompleteTail: truncated);
+
+                    if (!explicitRange && !truncated && offset == 0)
+                        return Task.FromResult(AgentToolResult.Success(decoded));
+
+                    return Task.FromResult(
+                        AgentToolResult.Success(
+                            JsonSerializer.Serialize(
+                                new
+                                {
+                                    path,
+                                    offset,
+                                    bytesRead  = slice.Length,
+                                    totalBytes = st.Size,
+                                    truncated,
+                                    content    = decoded
+                                })));
                 }
 
                 case "write":
@@ -297,6 +303,34 @@ public sealed class GeminiSandboxTools
 
     private static string Truncate(string text, int maxChars) =>
         text.Length <= maxChars ? text : text[..maxChars] + "\n...[已截断]";
+
+    private static string DecodeUtf8Safe(byte[] bytes, bool trimIncompleteTail)
+    {
+        int length = bytes.Length;
+        if (trimIncompleteTail && length > 0)
+        {
+            // 按字节截断可能落在多字节 UTF-8 字符中间，向前最多回退 3 字节剥离残缺尾序列。
+            int back = 0;
+            while (back < 3 && back < length && (bytes[length - 1 - back] & 0xC0) == 0x80)
+                back++;
+
+            if (back < length)
+            {
+                byte lead = bytes[length - 1 - back];
+                int expectedLen = lead switch
+                {
+                    >= 0xF0 => 4,
+                    >= 0xE0 => 3,
+                    >= 0xC0 => 2,
+                    _       => 1
+                };
+                if (expectedLen > back + 1)
+                    length -= back + 1;
+            }
+        }
+
+        return Encoding.UTF8.GetString(bytes, 0, length);
+    }
 
     private static JsonObject BuildExecSchema() =>
         new()
@@ -355,6 +389,16 @@ public sealed class GeminiSandboxTools
                 {
                     ["type"]        = "string",
                     ["description"] = "沙箱 VFS 路径，如 /work/demo.svg 或 /inbox。"
+                },
+                ["offset"] = new JsonObject
+                {
+                    ["type"]        = "integer",
+                    ["description"] = "action=read 时的起始字节偏移（可选，默认 0，支持大文件分段读取）。"
+                },
+                ["max_bytes"] = new JsonObject
+                {
+                    ["type"]        = "integer",
+                    ["description"] = "action=read 时的最大读取字节数（可选，上限 262144 字节）。"
                 },
                 ["content"] = new JsonObject
                 {

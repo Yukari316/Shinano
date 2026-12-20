@@ -282,6 +282,18 @@ public sealed class GeminiSandboxSettingsView
 
     /// <summary>最近一次初始化失败原因（正常时为 null）。</summary>
     public string? LastError { get; init; }
+
+    /// <summary>已加载原生库的 crate 版本号（尚未初始化时为 null）。</summary>
+    public string? NativeVersion { get; init; }
+
+    /// <summary>已加载原生库的编译目标三元组（尚未初始化时为 null）。</summary>
+    public string? NativeTarget { get; init; }
+
+    /// <summary>已加载原生库的构建配置（尚未初始化时为 null）。</summary>
+    public string? NativeBuildProfile { get; init; }
+
+    /// <summary>已加载原生库的 Git 提交哈希（可选）。</summary>
+    public string? NativeGitSha { get; init; }
 }
 
 /// <summary>保存沙箱与网络策略的请求体。</summary>

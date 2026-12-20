@@ -1020,26 +1020,37 @@ public sealed class GeminiPtcAndMultimodalTests
             ],
             invCtx);
 
-        // 1. 验证自动生成的 TypeScript & Python PTC 存根包含宿主工具与受控外部工具
+        // 1. 验证自动生成的 TypeScript & Python PTC 存根与原生库构建元数据
+        SandboxAvailabilityStatus status = manager.ProbeAvailability();
+        Assert.True(status.NativeLibraryFound);
+        Assert.False(string.IsNullOrWhiteSpace(status.NativeVersion));
+        Assert.False(string.IsNullOrWhiteSpace(status.NativeTarget));
+        Assert.NotEqual("unknown", status.NativeTarget);
+
         string tsStubs = session.GenerateStubs("ts");
         Assert.Contains("echo_double", tsStubs, StringComparison.Ordinal);
+        Assert.Contains("fail_empty", tsStubs, StringComparison.Ordinal);
         Assert.Contains("render_svg_or_html", tsStubs, StringComparison.Ordinal);
         string pyStubs = session.GenerateStubs("py");
         Assert.Contains("async def echo_double", pyStubs, StringComparison.Ordinal);
 
-        // 2. 验证 0 字节空文件写入/读取、大中文 UTF-8 池化写入与强 GC 后的静态回调稳定性
+        // 2. 验证 0 字节空文件、大中文 UTF-8 池化写入、原生范围读与强 GC 后的静态回调稳定性
         session.WriteFile("/work/empty.bin", []);
         Assert.Empty(session.ReadFile("/work/empty.bin"));
         string largeCjk = string.Concat(Enumerable.Repeat("终末地沙箱零拷贝测试", 256));
         session.WriteFile("/work/cjk.txt", Encoding.UTF8.GetBytes(largeCjk));
         Assert.Equal(largeCjk, Encoding.UTF8.GetString(session.ReadFile("/work/cjk.txt")));
 
+        session.WriteFile("/work/range.txt", Encoding.UTF8.GetBytes("你好世界123456"));
+        // "你好" 占 6 字节，"世界" 占 6 字节，从 offset=6 读取 6 字节应精准命中 "世界"。
+        Assert.Equal("世界", Encoding.UTF8.GetString(session.ReadFileRange("/work/range.txt", offset: 6, maxLen: 6)));
+
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
 
         // 3. TypeScript (L1 QuickJS-NG + Oxc) 读取 /inbox 并调用 C# PTC 工具写回 /work；
-        // 同时验证空错误信息失败结果必须以 ok: false 返回（不静默变成功）。
+        // 同时验证空错误信息失败结果返回 ok: false，且向 maxBinaryInputBytes=0 工具传入二进制入参会被 Rust 层直接拦截。
         NanocellExecResult tsRes = await session.ExecAsync(
             new NanocellExecRequest
             {
@@ -1050,6 +1061,8 @@ public sealed class GeminiPtcAndMultimodalTests
                     if (!r.ok) throw new Error(r.error);
                     const failRes = await ptc.fail_empty({});
                     if (failRes.ok) throw new Error('fail_empty should return ok:false');
+                    const binRes = await ptc.call('echo_double', { x: 1 }, new Uint8Array([1, 2, 3, 4]));
+                    if (binRes.ok) throw new Error('binary input should be rejected by Rust maxBinaryInputBytes=0');
                     fs.writeFile('/work/out.txt', `${inbox}:${r.data.doubled}`);
                     return r.data.doubled;
                 """
@@ -1060,7 +1073,7 @@ public sealed class GeminiPtcAndMultimodalTests
         Assert.Equal("42", tsRes.ValueJson);
         Assert.Equal("from-inbox:42", Encoding.UTF8.GetString(session.ReadFile("/work/out.txt")));
 
-        // 3.5 第 2 轮同名附件必须覆盖 /inbox/hello.txt，而不是沿用第 1 轮旧内容。
+        // 3.5 第 2 轮同名附件必须覆盖 /inbox/hello.txt，同时原子替换 PTC 工具表移除 fail_empty 后存根与 ptc.list() 立即消失。
         AgentToolInvocationContext invCtxTurn2 = new()
         {
             SessionKind = AgentSessionKind.Group,
@@ -1070,7 +1083,7 @@ public sealed class GeminiPtcAndMultimodalTests
         };
         ManagedSandboxSession sameSession = manager.GetOrCreateSession(
             key,
-            [echoTool, failEmptyTool],
+            [echoTool],
             [
                 new GeminiIncomingAttachment
                 {
@@ -1083,6 +1096,21 @@ public sealed class GeminiPtcAndMultimodalTests
             invCtxTurn2);
         Assert.Same(session, sameSession);
         Assert.Equal("from-turn-2", Encoding.UTF8.GetString(session.ReadFile("/inbox/hello.txt")));
+        Assert.DoesNotContain("fail_empty", session.GenerateStubs("ts"), StringComparison.Ordinal);
+
+        // 3.6 通过 gemini_sandbox_files 验证范围读取与多字节 UTF-8 截断尾清理。
+        GeminiSandboxTools sandboxTools = new(manager);
+        AgentToolDefinition filesDef = sandboxTools.CreateDefinitions().Single(d => d.Name == GeminiSandboxTools.TOOL_SANDBOX_FILES);
+        using (manager.BindTurn("turn-ffi-2", key, invCtxTurn2, [echoTool], []))
+        {
+            // "你好世界123456" 从 offset=0 读取 7 字节会截断在第 3 个汉字（"世"）第 1 字节处，应干净输出 "你好"。
+            using JsonDocument rangeArgs = JsonDocument.Parse("""{"action":"read","path":"/work/range.txt","offset":0,"max_bytes":7}""");
+            AgentToolResult rangeRes = await filesDef.ExecuteAsync(invCtxTurn2, rangeArgs.RootElement, TestContext.Current.CancellationToken);
+            Assert.False(rangeRes.IsError, rangeRes.Text);
+            using JsonDocument parsed = JsonDocument.Parse(rangeRes.Text);
+            Assert.True(parsed.RootElement.GetProperty("truncated").GetBoolean());
+            Assert.Equal("你好", parsed.RootElement.GetProperty("content").GetString());
+        }
 
         // 4. Python 3 (L1 Monty) 直接 await echo_double(x=15) 并读取上一步产物
         NanocellExecResult pyRes = await session.ExecAsync(
@@ -1129,12 +1157,14 @@ public sealed class GeminiPtcAndMultimodalTests
 
             string url = string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{port}/ping");
 
-            // 默认 blockPrivateNetworks=true 拦截 loopback
+            // 默认 blockPrivateNetworks=true 拦截 loopback，并返回结构化拦截诊断。
             NanocellExecResult blocked = await session.ExecAsync(
                 new NanocellExecRequest { Tier = "bash", Code = $"curl -sS {url}" },
                 stdin: null,
                 TestContext.Current.CancellationToken);
             Assert.NotEqual(0, blocked.ExitCode);
+            Assert.True(blocked.NetworkBlockedCount >= 1);
+            Assert.NotEmpty(blocked.NetworkBlockedTargets);
 
             // 热更新放行 127.0.0.1/32
             session.UpdateNetworkPolicy(
@@ -1160,6 +1190,154 @@ public sealed class GeminiPtcAndMultimodalTests
         // 幂等重复 Dispose 不抛异常。
         session.Dispose();
         session.Dispose();
+    }
+
+    [Fact]
+    public async Task NanocellFfi_QueuesPtcConcurrencyInRustAndPropagatesNativeCancelTokenOnDestroy()
+    {
+        string? libPath = NanocellNative.DiscoverLibraryPath(null);
+        Assert.SkipWhen(libPath is null, "当前环境未构建 nanocell_ffi 原生动态库，跳过真实 P/Invoke 测试");
+
+        GeminiSandboxSettingsRecord settings = new()
+        {
+            Enabled                = true,
+            MaxConcurrentSandboxes = 4,
+            MemoryLimitMb          = 128,
+            VfsQuotaMb             = 64,
+            ExecTimeoutSeconds     = 30,
+            NativeLibraryPath      = libPath
+        };
+
+        GeminiStagedMediaTools staged = new(tools: null, browser: null, NullLogger<GeminiStagedMediaTools>.Instance);
+        using NanocellSessionManager manager = new(settings, staged, NullLogger<NanocellSessionManager>.Instance);
+
+        int inFlight = 0;
+        int maxObserved = 0;
+        RegisteredAgentTool queuedTool = new()
+        {
+            PluginId      = "test",
+            PluginName    = "Test",
+            Version       = "1.0.0",
+            PluginEnabled = true,
+            HostEnabled   = true,
+            Definition = new AgentToolDefinition
+            {
+                Name             = "slow_echo",
+                DisplayName      = "慢回显",
+                Description      = "Sleep briefly and return n",
+                ParametersSchema = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["n"] = new JsonObject { ["type"] = "integer" }
+                    }
+                },
+                IsReadOnly      = true,
+                AllowedSessions = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync    = async (_, args, ct) =>
+                {
+                    int current = Interlocked.Increment(ref inFlight);
+                    int snapshot;
+                    do
+                    {
+                        snapshot = Volatile.Read(ref maxObserved);
+                        if (current <= snapshot) break;
+                    }
+                    while (Interlocked.CompareExchange(ref maxObserved, current, snapshot) != snapshot);
+
+                    try
+                    {
+                        await Task.Delay(60, ct);
+                        int n = args.TryGetProperty("n", out JsonElement el) && el.TryGetInt32(out int v) ? v : 0;
+                        return AgentToolResult.Success(string.Create(CultureInfo.InvariantCulture, $"{{\"n\":{n}}}"));
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref inFlight);
+                    }
+                }
+            }
+        };
+
+        TaskCompletionSource<bool> enteredWait = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> observedCancel = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisteredAgentTool waitCancelTool = new()
+        {
+            PluginId      = "test",
+            PluginName    = "Test",
+            Version       = "1.0.0",
+            PluginEnabled = true,
+            HostEnabled   = true,
+            Definition = new AgentToolDefinition
+            {
+                Name             = "wait_cancel",
+                DisplayName      = "等待取消",
+                Description      = "Wait until cancelled",
+                ParametersSchema = new JsonObject { ["type"] = "object" },
+                IsReadOnly       = true,
+                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync     = async (_, _, ct) =>
+                {
+                    enteredWait.TrySetResult(true);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(15), ct);
+                        return AgentToolResult.Success("completed");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        observedCancel.TrySetResult(true);
+                        throw;
+                    }
+                }
+            }
+        };
+
+        GeminiSessionKey key = GeminiSessionKey.Normalize(GeminiSessionKind.Private, default, USER_B);
+        AgentToolInvocationContext ctx = new()
+        {
+            SessionKind = AgentSessionKind.Private,
+            GroupId     = 0,
+            SenderId    = USER_B,
+            TurnId      = "turn-cancel"
+        };
+
+        ManagedSandboxSession session = manager.GetOrCreateSession(key, [queuedTool, waitCancelTool], [], ctx);
+
+        // 1. 并发发起 6 路 PTC 调用：Rust 侧按 maxConcurrentPtc=4 排队执行，6 路全部成功且并发峰值不超过 4。
+        NanocellExecResult queueRes = await session.ExecAsync(
+            new NanocellExecRequest
+            {
+                Tier = "ts",
+                Code = """
+                    const results = await Promise.all([1, 2, 3, 4, 5, 6].map((n) => ptc.slow_echo({ n })));
+                    if (results.some((r) => !r.ok)) throw new Error('queued PTC call failed');
+                    return results.reduce((sum, r) => sum + r.data.n, 0);
+                """
+            },
+            stdin: null,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(0, queueRes.ExitCode);
+        Assert.Equal("21", queueRes.ValueJson);
+        Assert.InRange(maxObserved, 1, ManagedSandboxSession.MAX_CONCURRENT_PTC_CALLS);
+
+        // 2. 销毁会话触发 Rust abort_all + *_ex 原生取消令牌传播，阻塞中的宿主 PTC 工具须迅速收到 CancellationToken 取消。
+        Task<NanocellExecResult> running = session.ExecAsync(
+            new NanocellExecRequest
+            {
+                Tier = "ts",
+                Code = "await ptc.wait_cancel({});"
+            },
+            stdin: null,
+            TestContext.Current.CancellationToken);
+
+        await enteredWait.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Task destroyTask = Task.Run(() => manager.DestroySession(key), TestContext.Current.CancellationToken);
+
+        Assert.True(await observedCancel.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        await destroyTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await running.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
     }
 
     private sealed class FixedPluginConfig<T> : IPluginConfig<T> where T : class

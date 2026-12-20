@@ -72,13 +72,21 @@ public sealed class NanocellSessionManager : IDisposable
         GeminiSandboxSettingsRecord settings = CurrentSettings;
         string? libPath = NanocellNative.DiscoverLibraryPath(settings.NativeLibraryPath, _dataDirectory);
         string? wasmDir = NanocellNative.DiscoverWasmDir(settings.WasmAssetsPath, _dataDirectory);
+        NanocellCapabilities? caps;
+        lock (_runtimeLock)
+            caps = _native?.Capabilities;
+
         return new SandboxAvailabilityStatus
         {
-            Enabled          = settings.Enabled,
+            Enabled            = settings.Enabled,
             NativeLibraryFound = libPath is not null,
-            WasmAssetsFound  = wasmDir is not null,
-            ActiveSessions   = _sessions.Count,
-            LastError        = _loadFailureReason
+            WasmAssetsFound    = wasmDir is not null,
+            ActiveSessions     = _sessions.Count,
+            LastError          = _loadFailureReason,
+            NativeVersion      = caps is { CrateVersion.Length: > 0 } ? caps.CrateVersion : null,
+            NativeTarget       = caps is { TargetTriple.Length: > 0 } ? caps.TargetTriple : null,
+            NativeBuildProfile = caps is { BuildProfile.Length: > 0 } ? caps.BuildProfile : null,
+            NativeGitSha       = caps?.GitSha
         };
     }
 
@@ -245,9 +253,6 @@ public sealed class NanocellSessionManager : IDisposable
             ? null
             : Path.Combine(_dataDirectory, "gemini-sandbox", "staging");
 
-        if (!string.IsNullOrWhiteSpace(stagingRoot))
-            CleanupStaleStagingDirs(stagingRoot);
-
         try
         {
             NanocellNative native = NanocellNative.Load(libPath);
@@ -258,13 +263,19 @@ public sealed class NanocellSessionManager : IDisposable
                     AotCache                = aotCacheDir is not null,
                     AotCacheDir             = aotCacheDir,
                     DefaultMemoryLimitBytes = (ulong)Math.Clamp(settings.MemoryLimitMb, 32, 2048) * 1024UL * 1024UL,
-                    StagingRoot             = stagingRoot
+                    StagingRoot             = stagingRoot,
+                    CleanStagingRootOnStart = stagingRoot is not null
                 });
             _native            = native;
             _runtimeHandle     = runtime;
             _loadFailureReason = null;
+            NanocellCapabilities caps = native.Capabilities;
             _logger.LogInformation(
-                "已初始化 nanocell 纯 Rust 沙箱运行时：lib={LibPath}，wasmDir={WasmDir}",
+                "已初始化 nanocell 纯 Rust 沙箱运行时：version={Version}，target={Target}，profile={Profile}，sha={GitSha}，lib={LibPath}，wasmDir={WasmDir}",
+                caps.CrateVersion,
+                caps.TargetTriple,
+                caps.BuildProfile,
+                caps.GitSha ?? "n/a",
                 libPath,
                 wasmDir ?? "（未配置，仅 L1 TS/JS/Py 可用）");
         }
@@ -272,30 +283,6 @@ public sealed class NanocellSessionManager : IDisposable
         {
             _loadFailureReason = exception.Message;
             throw;
-        }
-    }
-
-    private void CleanupStaleStagingDirs(string stagingRoot)
-    {
-        try
-        {
-            if (!Directory.Exists(stagingRoot))
-                return;
-            foreach (string dir in Directory.EnumerateDirectories(stagingRoot, "nanocell-stage-*"))
-            {
-                try
-                {
-                    Directory.Delete(dir, recursive: true);
-                }
-                catch (Exception exception)
-                {
-                    _logger.LogDebug(exception, "清理残留沙箱暂存目录失败：{Dir}", dir);
-                }
-            }
-        }
-        catch (Exception exception)
-        {
-            _logger.LogDebug(exception, "扫描残留沙箱暂存目录失败：{Root}", stagingRoot);
         }
     }
 
@@ -310,10 +297,12 @@ public sealed class NanocellSessionManager : IDisposable
 
         NanocellSessionConfig cfg = new()
         {
-            SqliteFilename   = ":memory:",
-            WorkDir          = "/work",
-            MemoryLimitBytes = memBytes,
-            MaxOutputBytes   = 1024UL * 1024UL,
+            SqliteFilename         = ":memory:",
+            WorkDir                = "/work",
+            MemoryLimitBytes       = memBytes,
+            MaxOutputBytes         = 1024UL * 1024UL,
+            MaxConcurrentPtc       = ManagedSandboxSession.MAX_CONCURRENT_PTC_CALLS,
+            MaxPtcBinaryInputBytes = 0,
             Quota = new NanocellVfsQuota
             {
                 MaxTotalSize = vfsBytes,
@@ -328,7 +317,7 @@ public sealed class NanocellSessionManager : IDisposable
         try
         {
             managed = new ManagedSandboxSession(key, native, runtime, sessionHandle, _stagedTools, _logger);
-            managed.RegisterStagedTools(_stagedTools.GetSpecs());
+            managed.ReplaceStagedTools(_stagedTools.GetSpecs());
             _logger.LogInformation("已按需创建 Gemini 沙箱工作区：{SessionKey}", key);
             return managed;
         }
@@ -367,14 +356,15 @@ public sealed class ManagedSandboxSession : IDisposable
         GeminiSandboxTools.TOOL_SANDBOX_FILES
     };
 
-    private const int MAX_CONCURRENT_PTC_CALLS = 4;
+    internal const int MAX_CONCURRENT_PTC_CALLS = 4;
+
+    private const int CANCEL_POLL_INTERVAL_MS = 50;
 
     private readonly NanocellNative                 _native;
     private readonly nint                           _runtimeHandle;
     private readonly GeminiStagedMediaTools         _stagedTools;
     private readonly ILogger                        _logger;
     private readonly SemaphoreSlim                  _execLock       = new(1, 1);
-    private readonly SemaphoreSlim                  _ptcConcurrency = new(MAX_CONCURRENT_PTC_CALLS, MAX_CONCURRENT_PTC_CALLS);
     private readonly Lock                           _stateLock      = new();
     private readonly CancellationTokenSource        _sessionCts     = new();
     private          nint                           _sessionHandle;
@@ -423,12 +413,12 @@ public sealed class ManagedSandboxSession : IDisposable
     /// <summary>所属对话会话唯一键。</summary>
     public GeminiSessionKey SessionKey { get; }
 
-    internal void RegisterStagedTools(IReadOnlyList<NanocellStagedToolSpec> specs)
+    internal void ReplaceStagedTools(IReadOnlyList<NanocellStagedToolSpec> specs)
     {
         lock (_stateLock)
         {
             if (_disposed || _sessionHandle == 0) return;
-            _native.RegisterStagedTools(_sessionHandle, specs);
+            _native.ReplaceStagedTools(_sessionHandle, specs);
         }
     }
 
@@ -466,16 +456,17 @@ public sealed class ManagedSandboxSession : IDisposable
                         specs.Add(
                             new NanocellPtcToolSpec
                             {
-                                Name             = tool.Definition.Name,
-                                Description      = tool.Definition.Description,
-                                ParametersSchema = tool.Definition.ParametersSchema,
-                                ReturnsBinary    = false
+                                Name                = tool.Definition.Name,
+                                Description         = tool.Definition.Description,
+                                ParametersSchema    = tool.Definition.ParametersSchema,
+                                ReturnsBinary       = false,
+                                MaxBinaryInputBytes = 0
                             });
                     }
                 }
 
                 _ptcTools = map;
-                _native.RegisterPtcTools(_sessionHandle, specs);
+                _native.ReplacePtcTools(_sessionHandle, specs);
             }
 
             if (incomingAttachments is { Count: > 0 })
@@ -543,9 +534,19 @@ public sealed class ManagedSandboxSession : IDisposable
                 using CancellationTokenRegistration reg = linkedCts.Token.Register(
                     () => _native.TriggerAbort(abortHandle));
 
-                return await Task.Run(
+                NanocellExecResult result = await Task.Run(
                     () => _native.Exec(_runtimeHandle, sessionHandle, request, stdin, abortHandle),
                     CancellationToken.None);
+                if (result.NetworkBlockedCount > 0)
+                {
+                    _logger.LogWarning(
+                        "沙箱出站网络请求被安全策略拦截：session={SessionKey}，count={Count}，targets={Targets}",
+                        SessionKey,
+                        result.NetworkBlockedCount,
+                        string.Join(", ", result.NetworkBlockedTargets));
+                }
+
+                return result;
             }
             finally
             {
@@ -580,6 +581,16 @@ public sealed class ManagedSandboxSession : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed || _sessionHandle == 0, this);
             return _native.VfsRead(_sessionHandle, path);
+        }
+    }
+
+    /// <summary>从沙箱 VFS 指定偏移按字节上限分段读取。</summary>
+    public byte[] ReadFileRange(string path, ulong offset, int maxLen)
+    {
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed || _sessionHandle == 0, this);
+            return _native.VfsReadRange(_sessionHandle, path, offset, maxLen);
         }
     }
 
@@ -619,12 +630,14 @@ public sealed class ManagedSandboxSession : IDisposable
         if (Interlocked.Exchange(ref _disposeState, 1) != 0)
             return;
 
-        // 立即注销回调表项并触发会话取消信号，使正在执行的 Rust 脚本与外部工具迅速中止而不长时间阻塞调用方。
+        // 立即注销回调表项、触发会话取消并调用 Rust 会话级 abort_all，使在途脚本与宿主回调快速中止。
         nint dispatcherId;
+        nint activeSessionHandle;
         lock (_stateLock)
         {
-            dispatcherId  = _dispatcherId;
-            _dispatcherId = 0;
+            dispatcherId        = _dispatcherId;
+            _dispatcherId       = 0;
+            activeSessionHandle = _sessionHandle;
         }
 
         NanocellNative.UnregisterDispatcher(dispatcherId);
@@ -636,6 +649,9 @@ public sealed class ManagedSandboxSession : IDisposable
         {
             // 已释放时忽略。
         }
+
+        if (activeSessionHandle != 0)
+            _native.AbortAll(activeSessionHandle);
 
         // 等待在途执行收到中断信号并退出后再销毁 Rust 会话句柄；不释放 SemaphoreSlim 以避免并发等待者抛 ObjectDisposedException。
         _execLock.Wait();
@@ -660,96 +676,90 @@ public sealed class ManagedSandboxSession : IDisposable
         }
     }
 
-    private NanocellHostToolReply DispatchPtcSync(string metaJson, byte[]? binaryInput)
+    private NanocellHostToolReply DispatchPtcSync(string metaJson, byte[]? binaryInput, nint nativeCancelToken)
     {
-        if (Volatile.Read(ref _disposeState) != 0)
-            return NanocellHostToolReply.FromError("沙箱会话已关闭");
+        if (Volatile.Read(ref _disposeState) != 0 || _native.IsCancelRequested(nativeCancelToken))
+            return NanocellHostToolReply.FromError("沙箱会话已关闭或调用已取消");
 
-        // 非阻塞并发闸门：防止单次脚本通过 Promise.all 占满共享 Tokio 阻塞线程池导致全 Bot 沙箱假死。
-        if (!_ptcConcurrency.Wait(0))
-            return NanocellHostToolReply.FromError($"并发 PTC 调用数超出上限（最多 {MAX_CONCURRENT_PTC_CALLS} 路并发）");
+        NanocellPtcCallbackMeta? meta = JsonSerializer.Deserialize<NanocellPtcCallbackMeta>(metaJson);
+        if (meta is null || string.IsNullOrWhiteSpace(meta.Tool))
+            return NanocellHostToolReply.FromError("PTC 调用缺少工具名称");
 
+        RegisteredAgentTool? tool;
+        AgentToolInvocationContext? context;
+        CancellationToken activeExecToken;
+        lock (_stateLock)
+        {
+            if (_disposed)
+                return NanocellHostToolReply.FromError("沙箱会话已关闭");
+            _ptcTools.TryGetValue(meta.Tool, out tool);
+            context         = _currentContext;
+            activeExecToken = _activeExecToken;
+        }
+
+        if (tool is null)
+            return NanocellHostToolReply.FromError($"工具 {meta.Tool} 未在当前会话启用");
+        if (context is null)
+            return NanocellHostToolReply.FromError("缺少当前对话轮调用上下文");
+
+        using CancellationTokenSource cts = activeExecToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(activeExecToken)
+            : new CancellationTokenSource();
+        cts.CancelAfter(TimeSpan.FromSeconds(60));
         try
         {
-            NanocellPtcCallbackMeta? meta = JsonSerializer.Deserialize<NanocellPtcCallbackMeta>(metaJson);
-            if (meta is null || string.IsNullOrWhiteSpace(meta.Tool))
-                return NanocellHostToolReply.FromError("PTC 调用缺少工具名称");
+            AgentToolResult result = RunWithNativeCancel(
+                nativeCancelToken,
+                cts,
+                ct => tool.Definition.ExecuteAsync(context, meta.Args, ct));
+            if (result.IsError)
+                return NanocellHostToolReply.FromError(result.Text);
 
-            RegisteredAgentTool? tool;
-            AgentToolInvocationContext? context;
-            CancellationToken activeExecToken;
-            lock (_stateLock)
+            // 若工具返回单一二进制媒体且未附长文本，优先走原生二进制零拷贝通道。
+            if (result.Media.Count == 1 && result.Text.Length == 0)
             {
-                if (_disposed)
-                    return NanocellHostToolReply.FromError("沙箱会话已关闭");
-                _ptcTools.TryGetValue(meta.Tool, out tool);
-                context         = _currentContext;
-                activeExecToken = _activeExecToken;
+                AgentToolMedia m = result.Media[0];
+                return NanocellHostToolReply.FromBinary(m.MediaType, m.Data);
             }
 
-            if (tool is null)
-                return NanocellHostToolReply.FromError($"工具 {meta.Tool} 未在当前会话启用");
-            if (context is null)
-                return NanocellHostToolReply.FromError("缺少当前对话轮调用上下文");
-
-            using CancellationTokenSource cts = activeExecToken.CanBeCanceled
-                ? CancellationTokenSource.CreateLinkedTokenSource(activeExecToken)
-                : new CancellationTokenSource();
-            cts.CancelAfter(TimeSpan.FromSeconds(60));
-            try
+            if (result.Images.Count == 1 && result.Text.Length == 0)
             {
-                AgentToolResult result = tool.Definition.ExecuteAsync(context, meta.Args, cts.Token)
-                                             .GetAwaiter()
-                                             .GetResult();
-                if (result.IsError)
-                    return NanocellHostToolReply.FromError(result.Text);
-
-                // 若工具返回单一二进制媒体且未附长文本，优先走原生二进制零拷贝通道。
-                if (result.Media.Count == 1 && result.Text.Length == 0)
-                {
-                    AgentToolMedia m = result.Media[0];
-                    return NanocellHostToolReply.FromBinary(m.MediaType, m.Data);
-                }
-
-                if (result.Images.Count == 1 && result.Text.Length == 0)
-                {
-                    AgentToolImage img = result.Images[0];
-                    return NanocellHostToolReply.FromBinary(img.MediaType, img.Data);
-                }
-
-                // 尝试将 JSON 文本直接作为结构化 JSON 返回给脚本，方便 TS/Py 访问字段。
-                string trimmed = result.Text.Trim();
-                if ((trimmed.StartsWith('{') && trimmed.EndsWith('}')) || (trimmed.StartsWith('[') && trimmed.EndsWith(']')))
-                {
-                    try
-                    {
-                        using JsonDocument _ = JsonDocument.Parse(trimmed);
-                        return NanocellHostToolReply.FromJson(trimmed);
-                    }
-                    catch (JsonException)
-                    {
-                        // 非合法 JSON 时按纯文本返回。
-                    }
-                }
-
-                return NanocellHostToolReply.FromText(result.Text);
+                AgentToolImage img = result.Images[0];
+                return NanocellHostToolReply.FromBinary(img.MediaType, img.Data);
             }
-            catch (Exception exception)
+
+            // 尝试将 JSON 文本直接作为结构化 JSON 返回给脚本，方便 TS/Py 访问字段。
+            string trimmed = result.Text.Trim();
+            if ((trimmed.StartsWith('{') && trimmed.EndsWith('}')) || (trimmed.StartsWith('[') && trimmed.EndsWith(']')))
             {
-                _logger.LogWarning(exception, "沙箱 PTC 调用宿主工具 {Tool} 失败", meta.Tool);
-                return NanocellHostToolReply.FromError($"调用工具 {meta.Tool} 失败：{exception.Message}");
+                try
+                {
+                    using JsonDocument _ = JsonDocument.Parse(trimmed);
+                    return NanocellHostToolReply.FromJson(trimmed);
+                }
+                catch (JsonException)
+                {
+                    // 非合法 JSON 时按纯文本返回。
+                }
             }
+
+            return NanocellHostToolReply.FromText(result.Text);
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _ptcConcurrency.Release();
+            return NanocellHostToolReply.FromError($"工具 {meta.Tool} 执行已取消或超时");
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "沙箱 PTC 调用宿主工具 {Tool} 失败", meta.Tool);
+            return NanocellHostToolReply.FromError($"调用工具 {meta.Tool} 失败：{exception.Message}");
         }
     }
 
-    private NanocellHostToolReply DispatchStagedSync(string invocationJson)
+    private NanocellHostToolReply DispatchStagedSync(string invocationJson, nint nativeCancelToken)
     {
-        if (Volatile.Read(ref _disposeState) != 0)
-            return NanocellHostToolReply.FromError("沙箱会话已关闭");
+        if (Volatile.Read(ref _disposeState) != 0 || _native.IsCancelRequested(nativeCancelToken))
+            return NanocellHostToolReply.FromError("沙箱会话已关闭或调用已取消");
 
         NanocellStagedInvocation? inv = JsonSerializer.Deserialize<NanocellStagedInvocation>(invocationJson);
         if (inv is null || string.IsNullOrWhiteSpace(inv.Tool))
@@ -768,7 +778,53 @@ public sealed class ManagedSandboxSession : IDisposable
             ? CancellationTokenSource.CreateLinkedTokenSource(activeExecToken)
             : new CancellationTokenSource();
         cts.CancelAfter(TimeSpan.FromMilliseconds(clampedMs));
-        return _stagedTools.ExecuteAsync(inv, cts.Token).GetAwaiter().GetResult();
+        return RunWithNativeCancel(
+            nativeCancelToken,
+            cts,
+            ct => _stagedTools.ExecuteAsync(inv, ct));
+    }
+
+    private T RunWithNativeCancel<T>(
+        nint                             nativeCancelToken,
+        CancellationTokenSource          cts,
+        Func<CancellationToken, Task<T>> work)
+    {
+        if (_native.IsCancelRequested(nativeCancelToken))
+            cts.Cancel();
+
+        // 在同步 C 回调退出前必须同步等待监听任务结束，确保 nativeCancelToken 指针绝不越界悬垂。
+        using ManualResetEventSlim finished = new(initialState: false);
+        Task watcher = nativeCancelToken == 0 || cts.IsCancellationRequested
+            ? Task.CompletedTask
+            : Task.Run(() =>
+            {
+                while (!finished.Wait(CANCEL_POLL_INTERVAL_MS))
+                {
+                    if (_native.IsCancelRequested(nativeCancelToken))
+                    {
+                        try
+                        {
+                            cts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // 释放期间忽略。
+                        }
+
+                        break;
+                    }
+                }
+            });
+
+        try
+        {
+            return work(cts.Token).GetAwaiter().GetResult();
+        }
+        finally
+        {
+            finished.Set();
+            watcher.GetAwaiter().GetResult();
+        }
     }
 }
 
@@ -798,4 +854,16 @@ public sealed class SandboxAvailabilityStatus
 
     /// <summary>最近一次初始化失败原因（正常时为 null）。</summary>
     public string? LastError { get; init; }
+
+    /// <summary>已加载原生库的 crate 版本号（尚未加载时为 null）。</summary>
+    public string? NativeVersion { get; init; }
+
+    /// <summary>已加载原生库的编译目标三元组（尚未加载时为 null）。</summary>
+    public string? NativeTarget { get; init; }
+
+    /// <summary>已加载原生库的构建配置（尚未加载时为 null）。</summary>
+    public string? NativeBuildProfile { get; init; }
+
+    /// <summary>已加载原生库的 Git 提交哈希（可选）。</summary>
+    public string? NativeGitSha { get; init; }
 }

@@ -479,7 +479,11 @@ internal static class GeminiPanelEndpoints
             NativeLibraryFound     = status.NativeLibraryFound,
             WasmAssetsFound        = status.WasmAssetsFound,
             ActiveSessions         = status.ActiveSessions,
-            LastError              = status.LastError
+            LastError              = status.LastError,
+            NativeVersion          = status.NativeVersion,
+            NativeTarget           = status.NativeTarget,
+            NativeBuildProfile     = status.NativeBuildProfile,
+            NativeGitSha           = status.NativeGitSha
         };
 
     private static GeminiSpeechSettingsView BuildSpeechView(GeminiSpeechSettingsRecord r) =>

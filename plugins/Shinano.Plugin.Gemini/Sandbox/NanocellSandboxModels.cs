@@ -4,6 +4,54 @@ using System.Text.Json.Serialization;
 
 namespace Shinano.Plugin.Gemini.Sandbox;
 
+/// <summary><c>nanocell_ffi_capabilities_json</c> 返回的原生库能力与构建元数据。</summary>
+public sealed class NanocellCapabilities
+{
+    /// <summary>C-ABI 版本号。</summary>
+    [JsonPropertyName("abiVersion")]
+    public uint AbiVersion { get; init; }
+
+    /// <summary><c>nanocell-ffi</c> crate 版本号。</summary>
+    [JsonPropertyName("crateVersion")]
+    public string CrateVersion { get; init; } = string.Empty;
+
+    /// <summary>编译目标三元组（如 <c>x86_64-pc-windows-msvc</c>）。</summary>
+    [JsonPropertyName("targetTriple")]
+    public string TargetTriple { get; init; } = string.Empty;
+
+    /// <summary>构建配置（如 <c>release</c>、<c>debug</c>）。</summary>
+    [JsonPropertyName("buildProfile")]
+    public string BuildProfile { get; init; } = string.Empty;
+
+    /// <summary>构建时的 Git 提交哈希（可选）。</summary>
+    [JsonPropertyName("gitSha")]
+    public string? GitSha { get; init; }
+
+    /// <summary>支持的执行层列表。</summary>
+    [JsonPropertyName("tiers")]
+    public string[] Tiers { get; init; } = [];
+
+    /// <summary>是否启用 L3 微虚拟机层。</summary>
+    [JsonPropertyName("l3Available")]
+    public bool L3Available { get; init; }
+
+    /// <summary>是否支持 PTC。</summary>
+    [JsonPropertyName("ptc")]
+    public bool Ptc { get; init; }
+
+    /// <summary>是否支持二进制安全 PTC。</summary>
+    [JsonPropertyName("binarySafePtc")]
+    public bool BinarySafePtc { get; init; }
+
+    /// <summary>是否支持受控外部重型工具桥接。</summary>
+    [JsonPropertyName("stagedExternalTools")]
+    public bool StagedExternalTools { get; init; }
+
+    /// <summary>是否支持细粒度网络策略。</summary>
+    [JsonPropertyName("networkPolicy")]
+    public bool NetworkPolicy { get; init; }
+}
+
 /// <summary>传给 <c>nanocell_runtime_create</c> 的进程级运行时配置。</summary>
 public sealed class NanocellRuntimeConfig
 {
@@ -26,6 +74,10 @@ public sealed class NanocellRuntimeConfig
     /// <summary>受控外部工具桥接临时暂存根目录（可选）。</summary>
     [JsonPropertyName("stagingRoot")]
     public string? StagingRoot { get; init; }
+
+    /// <summary>运行时初始化时是否自动清扫 <see cref="StagingRoot" /> 下的残留 <c>nanocell-stage-*</c> 目录。</summary>
+    [JsonPropertyName("cleanStagingRootOnStart")]
+    public bool CleanStagingRootOnStart { get; init; }
 }
 
 /// <summary>传给 <c>nanocell_session_create</c> 的单会话沙箱配置。</summary>
@@ -43,15 +95,23 @@ public sealed class NanocellSessionConfig
     [JsonPropertyName("workDir")]
     public string WorkDir { get; init; } = "/work";
 
-    /// 单次执行默认内存上限（字节）。
+    /// <summary>单次执行默认内存上限（字节）。</summary>
     [JsonPropertyName("memoryLimitBytes")]
     public ulong? MemoryLimitBytes { get; init; }
 
-    /// 单次执行 stdout/stderr 各自最大字节数。
+    /// <summary>单次执行 stdout/stderr 各自最大字节数。</summary>
     [JsonPropertyName("maxOutputBytes")]
     public ulong? MaxOutputBytes { get; init; }
 
-    /// 沙箱出站网络策略。
+    /// <summary>单会话允许的最大并发在途 PTC 工具调用数。</summary>
+    [JsonPropertyName("maxConcurrentPtc")]
+    public int? MaxConcurrentPtc { get; init; }
+
+    /// <summary>工具未显式覆盖时的默认最大二进制输入字节数（0 表示拒绝任意非空二进制入参）。</summary>
+    [JsonPropertyName("maxPtcBinaryInputBytes")]
+    public ulong? MaxPtcBinaryInputBytes { get; init; }
+
+    /// <summary>沙箱出站网络策略。</summary>
     [JsonPropertyName("networkPolicy")]
     public NanocellNetworkPolicy NetworkPolicy { get; init; } = new();
 }
@@ -122,6 +182,10 @@ public sealed class NanocellPtcToolSpec
     /// <summary>是否可能返回原始二进制结果。</summary>
     [JsonPropertyName("returnsBinary")]
     public bool ReturnsBinary { get; init; }
+
+    /// <summary>单工具二进制输入上限（字节）；为 0 时在 Rust 侧直接拒绝任意非空二进制入参。</summary>
+    [JsonPropertyName("maxBinaryInputBytes")]
+    public ulong? MaxBinaryInputBytes { get; init; }
 }
 
 /// <summary>受控外部工具桥接的路径字段声明。</summary>
@@ -306,6 +370,14 @@ public sealed class NanocellExecResult
     /// <summary>执行耗时（毫秒）。</summary>
     [JsonPropertyName("durationMs")]
     public double DurationMs { get; init; }
+
+    /// <summary>本次执行中被 <see cref="NanocellNetworkPolicy" /> 拦截的出站请求总数。</summary>
+    [JsonPropertyName("networkBlockedCount")]
+    public int NetworkBlockedCount { get; init; }
+
+    /// <summary>本次执行中被网络策略拦截的目标摘要（Rust 侧去重并上限 32 条）。</summary>
+    [JsonPropertyName("networkBlockedTargets")]
+    public string[] NetworkBlockedTargets { get; init; } = [];
 }
 
 /// <summary>VFS 节点元数据。</summary>
