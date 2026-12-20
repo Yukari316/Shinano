@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -26,10 +27,21 @@ public sealed partial class GeminiStagedMediaTools
     /// <summary>将 SVG 或 HTML 渲染为单帧 PNG 或多帧序列的受控工具名。</summary>
     public const string TOOL_RENDER_SVG_OR_HTML = "render_svg_or_html";
 
-    private const int DEFAULT_PROCESS_TIMEOUT_SEC = 90;
-    private const int MAX_RENDER_FRAMES           = 120;
-    private const int MIN_RENDER_DIM              = 64;
-    private const int MAX_RENDER_DIM              = 2048;
+    private const int  DEFAULT_PROCESS_TIMEOUT_SEC = 90;
+    private const int  MAX_RENDER_FRAMES           = 120;
+    private const int  MIN_RENDER_DIM              = 64;
+    private const int  MAX_RENDER_DIM              = 2048;
+    private const long MAX_RENDER_SOURCE_BYTES     = 2L * 1024 * 1024;
+    private const int  MAX_PROBE_STDOUT_BYTES      = 2 * 1024 * 1024;
+    private const int  MAX_TRANSCODE_STDOUT_BYTES  = 64 * 1024;
+    private const int  MAX_PROCESS_STDERR_BYTES    = 32 * 1024;
+
+    // 仅允许单一媒体容器与图像帧序列解复用器，禁止 hls/dash/concat/sdp/rtp/rtsp/pls 播放列表与外部协议引用。
+    private const string ALLOWED_MEDIA_FORMATS =
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,ogg,mp3,wav,flac,aac,amr,gif,image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,mjpeg,mpeg,mpegts,asf,aiff,au,caf,opus";
+
+    private const string RENDER_STRICT_CSP =
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'";
 
     private readonly IPluginTools?                    _tools;
     private readonly IPluginBrowser?                  _browser;
@@ -89,7 +101,7 @@ public sealed partial class GeminiStagedMediaTools
         if (_tools is null)
             return NanocellHostToolReply.FromError("当前环境未提供 ffmpeg/ffprobe 能力");
 
-        string inputPath = ReadString(inv.StagedArgs, "inputPath");
+        string inputPath = AgentToolArgReader.ReadString(inv.StagedArgs, "inputPath");
         if (!IsInsideStageRoot(inputPath, inv.StagingDir) || !File.Exists(inputPath))
             return NanocellHostToolReply.FromError("inputPath 缺失或未指向有效的暂存输入文件");
 
@@ -97,14 +109,23 @@ public sealed partial class GeminiStagedMediaTools
         string ffprobeExe = ResolveExecutable(ffmpegDir, "ffprobe");
         string[] args =
         [
+            "-nostdin",
             "-v", "error",
+            "-protocol_whitelist", "file",
+            "-format_whitelist", ALLOWED_MEDIA_FORMATS,
             "-print_format", "json",
             "-show_format",
             "-show_streams",
             inputPath
         ];
 
-        (int exitCode, string stdout, string stderr) = await RunProcessAsync(ffprobeExe, args, inv.StagingDir, ct);
+        (int exitCode, string stdout, string stderr) = await RunProcessAsync(
+            ffprobeExe,
+            args,
+            inv.StagingDir,
+            inv.TimeoutMs,
+            MAX_PROBE_STDOUT_BYTES,
+            ct);
         if (exitCode != 0)
             return NanocellHostToolReply.FromError($"ffprobe 退出码 {exitCode}：{TrimText(stderr)}");
 
@@ -117,9 +138,9 @@ public sealed partial class GeminiStagedMediaTools
         if (_tools is null)
             return NanocellHostToolReply.FromError("当前环境未提供 ffmpeg 能力");
 
-        string inputPath = ReadString(inv.StagedArgs, "inputPath");
-        string inputDir = ReadString(inv.StagedArgs, "inputDir");
-        string outputPath = ReadString(inv.StagedArgs, "outputPath");
+        string inputPath = AgentToolArgReader.ReadString(inv.StagedArgs, "inputPath");
+        string inputDir = AgentToolArgReader.ReadString(inv.StagedArgs, "inputDir");
+        string outputPath = AgentToolArgReader.ReadString(inv.StagedArgs, "outputPath");
 
         if (!IsInsideStageRoot(outputPath, inv.StagingDir))
             return NanocellHostToolReply.FromError("outputPath 缺失或越出暂存目录");
@@ -141,15 +162,15 @@ public sealed partial class GeminiStagedMediaTools
         string ffmpegExe = ResolveExecutable(ffmpegDir, "ffmpeg");
         string outputExt = Path.GetExtension(outputPath).ToLowerInvariant();
         bool isGif = outputExt == ".gif";
-        double? fps = TryReadDouble(inv.StagedArgs, "fps");
-        int? width = TryReadInt(inv.StagedArgs, "width");
-        int? height = TryReadInt(inv.StagedArgs, "height");
-        double? startSec = TryReadDouble(inv.StagedArgs, "startSeconds");
-        double? durationSec = TryReadDouble(inv.StagedArgs, "durationSeconds");
-        bool audioOnly = ReadBool(inv.StagedArgs, "audioOnly", defaultValue: false);
-        int? audioBitrateKbps = TryReadInt(inv.StagedArgs, "audioBitrateKbps");
-        int? loop = TryReadInt(inv.StagedArgs, "loop");
-        bool gifPalette = ReadBool(inv.StagedArgs, "gifPalette", defaultValue: true);
+        double? fps = AgentToolArgReader.TryReadDouble(inv.StagedArgs, "fps");
+        int? width = AgentToolArgReader.TryReadInt(inv.StagedArgs, "width");
+        int? height = AgentToolArgReader.TryReadInt(inv.StagedArgs, "height");
+        double? startSec = AgentToolArgReader.TryReadDouble(inv.StagedArgs, "startSeconds");
+        double? durationSec = AgentToolArgReader.TryReadDouble(inv.StagedArgs, "durationSeconds");
+        bool audioOnly = AgentToolArgReader.ReadBool(inv.StagedArgs, "audioOnly", defaultValue: false);
+        int? audioBitrateKbps = AgentToolArgReader.TryReadInt(inv.StagedArgs, "audioBitrateKbps");
+        int? loop = AgentToolArgReader.TryReadInt(inv.StagedArgs, "loop");
+        bool gifPalette = AgentToolArgReader.ReadBool(inv.StagedArgs, "gifPalette", defaultValue: true);
 
         List<string> args =
         [
@@ -157,6 +178,7 @@ public sealed partial class GeminiStagedMediaTools
             "-hide_banner",
             "-loglevel", "error",
             "-protocol_whitelist", "file",
+            "-format_whitelist", ALLOWED_MEDIA_FORMATS,
             "-y"
         ];
 
@@ -168,7 +190,7 @@ public sealed partial class GeminiStagedMediaTools
 
         if (hasInputDir)
         {
-            string pattern = ReadString(inv.StagedArgs, "framePattern");
+            string pattern = AgentToolArgReader.ReadString(inv.StagedArgs, "framePattern");
             if (pattern.Length == 0)
                 pattern = "frame_%03d.png";
             if (!SafeFramePatternRegex().IsMatch(pattern))
@@ -255,7 +277,13 @@ public sealed partial class GeminiStagedMediaTools
 
         args.Add(outputPath);
 
-        (int exitCode, _, string stderr) = await RunProcessAsync(ffmpegExe, args, inv.StagingDir, ct);
+        (int exitCode, _, string stderr) = await RunProcessAsync(
+            ffmpegExe,
+            args,
+            inv.StagingDir,
+            inv.TimeoutMs,
+            MAX_TRANSCODE_STDOUT_BYTES,
+            ct);
         if (exitCode != 0 || !File.Exists(outputPath))
             return NanocellHostToolReply.FromError($"ffmpeg 失败（exit={exitCode}）：{TrimText(stderr)}");
 
@@ -275,9 +303,9 @@ public sealed partial class GeminiStagedMediaTools
         if (_browser is null)
             return NanocellHostToolReply.FromError("当前环境未提供无头浏览器渲染能力");
 
-        string inputPath = ReadString(inv.StagedArgs, "inputPath");
-        string outputPath = ReadString(inv.StagedArgs, "outputPath");
-        string outputDir = ReadString(inv.StagedArgs, "outputDir");
+        string inputPath = AgentToolArgReader.ReadString(inv.StagedArgs, "inputPath");
+        string outputPath = AgentToolArgReader.ReadString(inv.StagedArgs, "outputPath");
+        string outputDir = AgentToolArgReader.ReadString(inv.StagedArgs, "outputDir");
 
         if (!IsInsideStageRoot(inputPath, inv.StagingDir) || !File.Exists(inputPath))
             return NanocellHostToolReply.FromError("inputPath 缺失或未指向有效的 SVG/HTML 文件");
@@ -288,132 +316,147 @@ public sealed partial class GeminiStagedMediaTools
         if (outputDir.Length > 0 && !IsInsideStageRoot(outputDir, inv.StagingDir))
             return NanocellHostToolReply.FromError("outputDir 越出暂存目录");
 
-        int width = Math.Clamp(TryReadInt(inv.StagedArgs, "width") ?? 800, MIN_RENDER_DIM, MAX_RENDER_DIM);
-        int height = Math.Clamp(TryReadInt(inv.StagedArgs, "height") ?? 600, MIN_RENDER_DIM, MAX_RENDER_DIM);
-        double dpr = Math.Clamp(TryReadDouble(inv.StagedArgs, "deviceScaleFactor") ?? 1.0, 1.0, 2.0);
-        bool transparent = ReadBool(inv.StagedArgs, "transparent", defaultValue: false);
-        int frames = Math.Clamp(TryReadInt(inv.StagedArgs, "frames") ?? 1, 1, MAX_RENDER_FRAMES);
-        int frameDelayMs = Math.Clamp(TryReadInt(inv.StagedArgs, "frameDelayMs") ?? 80, 16, 1000);
-        int waitMs = Math.Clamp(TryReadInt(inv.StagedArgs, "waitMs") ?? 100, 0, 5000);
+        long inputSize = new FileInfo(inputPath).Length;
+        if (inputSize > MAX_RENDER_SOURCE_BYTES)
+            return NanocellHostToolReply.FromError($"待渲染 SVG/HTML 文件体积（{inputSize} 字节）超过上限（2 MiB）");
+
+        int width = Math.Clamp(AgentToolArgReader.TryReadInt(inv.StagedArgs, "width") ?? 800, MIN_RENDER_DIM, MAX_RENDER_DIM);
+        int height = Math.Clamp(AgentToolArgReader.TryReadInt(inv.StagedArgs, "height") ?? 600, MIN_RENDER_DIM, MAX_RENDER_DIM);
+        double dpr = Math.Clamp(AgentToolArgReader.TryReadDouble(inv.StagedArgs, "deviceScaleFactor") ?? 1.0, 1.0, 2.0);
+        bool transparent = AgentToolArgReader.ReadBool(inv.StagedArgs, "transparent", defaultValue: false);
+        int frames = Math.Clamp(AgentToolArgReader.TryReadInt(inv.StagedArgs, "frames") ?? 1, 1, MAX_RENDER_FRAMES);
+        int frameDelayMs = Math.Clamp(AgentToolArgReader.TryReadInt(inv.StagedArgs, "frameDelayMs") ?? 80, 16, 1000);
+        int waitMs = Math.Clamp(AgentToolArgReader.TryReadInt(inv.StagedArgs, "waitMs") ?? 100, 0, 5000);
 
         string source = await File.ReadAllTextAsync(inputPath, ct);
         bool isSvg = inputPath.EndsWith(".svg", StringComparison.OrdinalIgnoreCase)
                      || source.TrimStart().StartsWith("<svg", StringComparison.OrdinalIgnoreCase);
-        string html = isSvg ? WrapSvgInHtml(source, width, height, transparent) : source;
+        string html = isSvg ? WrapSvgInHtml(source, width, height, transparent) : InjectStrictCsp(source);
 
-        await using IBrowserSession session = await _browser.OpenAsync(ct);
-        IPage page = session.Page;
-
-        // 严格阻断所有外部网络请求，防止 SVG/HTML 渲染期间泄露宿主数据或访问内网。
-        await page.SetRequestInterceptionAsync(true);
-        page.Request += async (_, args) =>
-        {
-            string url = args.Request.Url ?? string.Empty;
-            bool allow = url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
-                         || url.Equals("about:blank", StringComparison.OrdinalIgnoreCase);
-            try
+        // 使用宿主无痕离网渲染通道：每次独立无痕上下文、停在 about:blank、网络层封死且叠加请求拦截与严格 CSP。
+        return await _browser.RunOfflineRenderAsync(
+            async page =>
             {
-                if (allow)
-                    await args.Request.ContinueAsync();
-                else
-                    await args.Request.AbortAsync();
-            }
-            catch
-            {
-                // 页面已关闭时忽略拦截回调异常。
-            }
-        };
-
-        await page.SetViewportAsync(
-            new ViewPortOptions
-            {
-                Width             = width,
-                Height            = height,
-                DeviceScaleFactor = dpr
-            });
-        await page.SetContentAsync(
-            html,
-            new SetContentOptions
-            {
-                WaitUntil = [WaitUntilNavigation.Load]
-            });
-
-        if (waitMs > 0)
-            await Task.Delay(waitMs, ct);
-
-        if (outputDir.Length > 0 && frames > 1)
-        {
-            Directory.CreateDirectory(outputDir);
-            List<string> writtenNames = new(frames);
-            for (int i = 0; i < frames; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                bool handledByHook = await page.EvaluateFunctionAsync<bool>(
-                    "(idx, total) => { if (typeof window.__shinanoRenderFrame === 'function') { window.__shinanoRenderFrame(idx, total); return true; } return false; }",
-                    i,
-                    frames);
-                if (!handledByHook && i > 0)
-                    await Task.Delay(frameDelayMs, ct);
-
-                string fileName = string.Create(CultureInfo.InvariantCulture, $"frame_{i + 1:D3}.png");
-                string frameFile = Path.Combine(outputDir, fileName);
-                await page.ScreenshotAsync(
-                    frameFile,
-                    new ScreenshotOptions
-                    {
-                        Type           = ScreenshotType.Png,
-                        OmitBackground = transparent
-                    });
-                writtenNames.Add(fileName);
-            }
-
-            string vfsOutDir = FindOriginalVfsOutput(inv, outputDir);
-            return NanocellHostToolReply.FromJson(
-                JsonSerializer.Serialize(
-                    new
-                    {
-                        outputDir    = vfsOutDir,
-                        frameCount   = writtenNames.Count,
-                        framePattern = "frame_%03d.png",
-                        width,
-                        height
-                    }));
-        }
-
-        string singleTarget = outputPath.Length > 0
-            ? outputPath
-            : Path.Combine(outputDir, "frame_001.png");
-        string? parentDir = Path.GetDirectoryName(singleTarget);
-        if (!string.IsNullOrEmpty(parentDir))
-            Directory.CreateDirectory(parentDir);
-
-        ScreenshotType screenshotType = singleTarget.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)
-            ? ScreenshotType.Webp
-            : singleTarget.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || singleTarget.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase)
-                ? ScreenshotType.Jpeg
-                : ScreenshotType.Png;
-
-        await page.ScreenshotAsync(
-            singleTarget,
-            new ScreenshotOptions
-            {
-                Type           = screenshotType,
-                OmitBackground = transparent && screenshotType != ScreenshotType.Jpeg
-            });
-
-        FileInfo renderedInfo = new(singleTarget);
-        string vfsSingle = outputPath.Length > 0
-            ? FindOriginalVfsOutput(inv, outputPath)
-            : $"{FindOriginalVfsOutput(inv, outputDir).TrimEnd('/')}/frame_001.png";
-        return NanocellHostToolReply.FromJson(
-            JsonSerializer.Serialize(
-                new
+                await page.SetRequestInterceptionAsync(true).WaitAsync(ct);
+                void OnRequest(object? sender, RequestEventArgs args) => _ = HandleOfflineRequestAsync(args);
+                page.Request += OnRequest;
+                try
                 {
-                    outputPath = vfsSingle,
-                    bytes      = renderedInfo.Length,
-                    width,
-                    height
-                }));
+                    await page.SetViewportAsync(
+                        new ViewPortOptions
+                        {
+                            Width             = width,
+                            Height            = height,
+                            DeviceScaleFactor = dpr
+                        }).WaitAsync(ct);
+                    await page.SetContentAsync(
+                        html,
+                        new SetContentOptions
+                        {
+                            WaitUntil = [WaitUntilNavigation.Load]
+                        }).WaitAsync(ct);
+
+                    if (waitMs > 0)
+                        await Task.Delay(waitMs, ct);
+
+                    if (outputDir.Length > 0 && frames > 1)
+                    {
+                        Directory.CreateDirectory(outputDir);
+                        List<string> writtenNames = new(frames);
+                        for (int i = 0; i < frames; i++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            bool handledByHook = await page.EvaluateFunctionAsync<bool>(
+                                "(idx, total) => { if (typeof window.__shinanoRenderFrame === 'function') { window.__shinanoRenderFrame(idx, total); return true; } return false; }",
+                                i,
+                                frames).WaitAsync(ct);
+                            if (!handledByHook && i > 0)
+                                await Task.Delay(frameDelayMs, ct);
+
+                            string fileName = string.Create(CultureInfo.InvariantCulture, $"frame_{i + 1:D3}.png");
+                            string frameFile = Path.Combine(outputDir, fileName);
+                            await page.ScreenshotAsync(
+                                frameFile,
+                                new ScreenshotOptions
+                                {
+                                    Type           = ScreenshotType.Png,
+                                    OmitBackground = transparent
+                                }).WaitAsync(ct);
+                            writtenNames.Add(fileName);
+                        }
+
+                        string vfsOutDir = FindOriginalVfsOutput(inv, outputDir);
+                        return NanocellHostToolReply.FromJson(
+                            JsonSerializer.Serialize(
+                                new
+                                {
+                                    outputDir    = vfsOutDir,
+                                    frameCount   = writtenNames.Count,
+                                    framePattern = "frame_%03d.png",
+                                    width,
+                                    height
+                                }));
+                    }
+
+                    string singleTarget = outputPath.Length > 0
+                        ? outputPath
+                        : Path.Combine(outputDir, "frame_001.png");
+                    string? parentDir = Path.GetDirectoryName(singleTarget);
+                    if (!string.IsNullOrEmpty(parentDir))
+                        Directory.CreateDirectory(parentDir);
+
+                    ScreenshotType screenshotType = singleTarget.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)
+                        ? ScreenshotType.Webp
+                        : singleTarget.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || singleTarget.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase)
+                            ? ScreenshotType.Jpeg
+                            : ScreenshotType.Png;
+
+                    await page.ScreenshotAsync(
+                        singleTarget,
+                        new ScreenshotOptions
+                        {
+                            Type           = screenshotType,
+                            OmitBackground = transparent && screenshotType != ScreenshotType.Jpeg
+                        }).WaitAsync(ct);
+
+                    FileInfo renderedInfo = new(singleTarget);
+                    string vfsSingle = outputPath.Length > 0
+                        ? FindOriginalVfsOutput(inv, outputPath)
+                        : $"{FindOriginalVfsOutput(inv, outputDir).TrimEnd('/')}/frame_001.png";
+                    return NanocellHostToolReply.FromJson(
+                        JsonSerializer.Serialize(
+                            new
+                            {
+                                outputPath = vfsSingle,
+                                bytes      = renderedInfo.Length,
+                                width,
+                                height
+                            }));
+                }
+                finally
+                {
+                    page.Request -= OnRequest;
+                }
+            },
+            ct);
+    }
+
+    private static async Task HandleOfflineRequestAsync(RequestEventArgs args)
+    {
+        string url = args.Request.Url ?? string.Empty;
+        bool allow = url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase)
+                     || url.Equals("about:blank", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            if (allow)
+                await args.Request.ContinueAsync();
+            else
+                await args.Request.AbortAsync();
+        }
+        catch
+        {
+            // 页面关闭时忽略拦截回调异常。
+        }
     }
 
     private static string FindOriginalVfsOutput(NanocellStagedInvocation inv, string stagedTarget)
@@ -433,14 +476,30 @@ public sealed partial class GeminiStagedMediaTools
         string bg = transparent ? "transparent" : "#ffffff";
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;padding:0;width:{width}px;height:{height}px;overflow:hidden;background:{bg};display:flex;align-items:center;justify-content:center;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif;}}svg{{max-width:100%;max-height:100%;}}</style></head><body>{svg}</body></html>");
+            $"<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{RENDER_STRICT_CSP}\"><style>html,body{{margin:0;padding:0;width:{width}px;height:{height}px;overflow:hidden;background:{bg};display:flex;align-items:center;justify-content:center;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif;}}svg{{max-width:100%;max-height:100%;}}</style></head><body>{svg}</body></html>");
+    }
+
+    private static string InjectStrictCsp(string html)
+    {
+        string meta = $"<meta http-equiv=\"Content-Security-Policy\" content=\"{RENDER_STRICT_CSP}\">";
+        Match headMatch = HeadOpenTagRegex().Match(html);
+        if (headMatch.Success)
+            return html.Insert(headMatch.Index + headMatch.Length, meta);
+
+        Match htmlMatch = HtmlOpenTagRegex().Match(html);
+        if (htmlMatch.Success)
+            return html.Insert(htmlMatch.Index + htmlMatch.Length, $"<head>{meta}</head>");
+
+        return $"<!doctype html><html><head><meta charset=\"utf-8\">{meta}</head><body>{html}</body></html>";
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(
-        string            executable,
+        string                executable,
         IReadOnlyList<string> args,
-        string            workingDir,
-        CancellationToken ct)
+        string                workingDir,
+        ulong                 timeoutMs,
+        int                   maxStdoutBytes,
+        CancellationToken     ct)
     {
         ProcessStartInfo psi = new()
         {
@@ -458,11 +517,15 @@ public sealed partial class GeminiStagedMediaTools
         if (!process.Start())
             throw new InvalidOperationException($"无法启动外部程序：{Path.GetFileName(executable)}");
 
+        int effectiveTimeoutMs = (int)Math.Clamp(
+            timeoutMs == 0 ? (ulong)(DEFAULT_PROCESS_TIMEOUT_SEC * 1000) : timeoutMs,
+            5_000UL,
+            120_000UL);
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(DEFAULT_PROCESS_TIMEOUT_SEC));
+        timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(effectiveTimeoutMs));
 
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+        Task<string> stdoutTask = ReadStreamBoundedAsync(process.StandardOutput.BaseStream, maxStdoutBytes, timeoutCts.Token);
+        Task<string> stderrTask = ReadStreamBoundedAsync(process.StandardError.BaseStream, MAX_PROCESS_STDERR_BYTES, timeoutCts.Token);
 
         try
         {
@@ -473,18 +536,47 @@ public sealed partial class GeminiStagedMediaTools
             try
             {
                 process.Kill(entireProcessTree: true);
+                process.WaitForExit(3_000);
             }
             catch
             {
                 // 进程可能已自行退出。
             }
 
+            await DrainQuietlyAsync(stdoutTask, stderrTask);
             throw;
         }
 
         string stdout = await stdoutTask;
         string stderr = await stderrTask;
         return (process.ExitCode, stdout, stderr);
+    }
+
+    private static async Task<string> ReadStreamBoundedAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        using MemoryStream captured = new();
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+        {
+            int remaining = maxBytes - (int)captured.Length;
+            if (remaining > 0)
+                captured.Write(buffer, 0, Math.Min(remaining, read));
+        }
+
+        return Encoding.UTF8.GetString(captured.GetBuffer(), 0, (int)captured.Length);
+    }
+
+    private static async Task DrainQuietlyAsync(Task stdoutTask, Task stderrTask)
+    {
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // 进程被杀后读取流被取消或关闭属于预期，统一观察避免 UnobservedTaskException。
+        }
     }
 
     private static string ResolveExecutable(string directory, string baseName) =>
@@ -591,43 +683,6 @@ public sealed partial class GeminiStagedMediaTools
             ]
         };
 
-    private static string ReadString(JsonElement obj, string name) =>
-        obj.ValueKind == JsonValueKind.Object
-        && obj.TryGetProperty(name, out JsonElement prop)
-        && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString()?.Trim() ?? string.Empty
-            : string.Empty;
-
-    private static int? TryReadInt(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int v))
-            return v;
-        return null;
-    }
-
-    private static double? TryReadDouble(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out double v))
-            return v;
-        return null;
-    }
-
-    private static bool ReadBool(JsonElement obj, string name, bool defaultValue)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return defaultValue;
-        return prop.ValueKind switch
-        {
-            JsonValueKind.True  => true,
-            JsonValueKind.False => false,
-            _                   => defaultValue
-        };
-    }
-
     private static string TrimText(string s)
     {
         string compact = s.Replace('\r', ' ').Replace('\n', ' ').Trim();
@@ -636,4 +691,10 @@ public sealed partial class GeminiStagedMediaTools
 
     [GeneratedRegex("^[a-zA-Z0-9._%-]+$", RegexOptions.CultureInvariant)]
     private static partial Regex SafeFramePatternRegex();
+
+    [GeneratedRegex(@"<head\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HeadOpenTagRegex();
+
+    [GeneratedRegex(@"<html\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlOpenTagRegex();
 }

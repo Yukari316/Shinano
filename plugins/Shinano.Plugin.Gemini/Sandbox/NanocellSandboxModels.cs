@@ -26,10 +26,6 @@ public sealed class NanocellRuntimeConfig
     /// <summary>受控外部工具桥接临时暂存根目录（可选）。</summary>
     [JsonPropertyName("stagingRoot")]
     public string? StagingRoot { get; init; }
-
-    /// <summary>Tokio 工作线程数（可选）。</summary>
-    [JsonPropertyName("workerThreads")]
-    public int? WorkerThreads { get; init; }
 }
 
 /// <summary>传给 <c>nanocell_session_create</c> 的单会话沙箱配置。</summary>
@@ -214,10 +210,6 @@ public sealed class NanocellStagedInvocation
     /// <summary>已把所有路径字段重写为隔离暂存目录绝对路径的参数。</summary>
     [JsonPropertyName("stagedArgs")]
     public JsonElement StagedArgs { get; init; }
-
-    /// <summary>原始 VFS 输入路径到暂存本地路径的映射表。</summary>
-    [JsonPropertyName("inputMappings")]
-    public Dictionary<string, string> InputMappings { get; init; } = [];
 
     /// <summary>原始 VFS 输出路径到暂存本地路径的映射表。</summary>
     [JsonPropertyName("outputMappings")]

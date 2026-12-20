@@ -1,9 +1,7 @@
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Shinano.Framework.Plugins;
-using Shinano.Plugin.Gemini.Chat;
 using Shinano.Plugin.Gemini.Persistence;
 
 namespace Shinano.Plugin.Gemini.Sandbox;
@@ -24,8 +22,9 @@ public sealed class GeminiSandboxTools
     /// <summary>操作沙箱虚拟文件系统的工具名。</summary>
     public const string TOOL_SANDBOX_FILES = "gemini_sandbox_files";
 
-    private const int MAX_RETURN_OUTPUT_CHARS = 16_000;
-    private const int MAX_READ_TEXT_BYTES     = 256 * 1024;
+    private const int   MAX_RETURN_OUTPUT_CHARS = 16_000;
+    private const int   MAX_READ_TEXT_BYTES     = 256 * 1024;
+    private const ulong MAX_STAT_READ_BYTES     = 4UL * 1024 * 1024;
 
     private readonly NanocellSessionManager _manager;
 
@@ -37,23 +36,25 @@ public sealed class GeminiSandboxTools
         [
             new AgentToolDefinition
             {
-                Name             = TOOL_SANDBOX_EXEC,
-                DisplayName      = "沙箱代码与命令执行（PTC）",
-                Description      = "在当前对话专属的隔离沙箱（nanocell）中运行 TypeScript(ts)、JavaScript(js)、Python(py) 或 Bash(bash) 脚本，适合多步任务编排、数据处理、生成 SVG/HTML 并调用内置受控工具（render_svg_or_html、media_transcode、media_probe）与所有已启用 PTC 工具（如 gemini_send_message、gemini_tts_synthesize、gemini_fetch_chat_media 等）。普通闲聊或简单问答无需进入沙箱。",
-                ParametersSchema = BuildExecSchema(),
-                IsReadOnly       = false,
-                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
-                ExecuteAsync     = ExecuteSandboxAsync
+                Name               = TOOL_SANDBOX_EXEC,
+                DisplayName        = "沙箱代码与命令执行（PTC）",
+                Description        = "在当前对话专属的隔离沙箱（nanocell）中运行 TypeScript(ts)、JavaScript(js)、Python(py) 或 Bash(bash) 脚本，适合多步任务编排、数据处理、生成 SVG/HTML 并调用内置受控工具（render_svg_or_html、media_transcode、media_probe）与所有已启用 PTC 工具（如 gemini_send_message、gemini_tts_synthesize、gemini_fetch_chat_media 等）。普通闲聊或简单问答无需进入沙箱。",
+                ParametersSchema   = BuildExecSchema(),
+                IsReadOnly         = false,
+                DefaultHostEnabled = true,
+                AllowedSessions    = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync       = ExecuteSandboxAsync
             },
             new AgentToolDefinition
             {
-                Name             = TOOL_SANDBOX_FILES,
-                DisplayName      = "沙箱工作区文件操作",
-                Description      = "查看、读取、写入或删除当前对话沙箱虚拟文件系统（/work 与 /inbox）中的文件与目录，也可获取沙箱内可用 PTC/外部工具的 TypeScript/Python 声明存根（action=stubs）。",
-                ParametersSchema = BuildFilesSchema(),
-                IsReadOnly       = false,
-                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
-                ExecuteAsync     = ExecuteFilesAsync
+                Name               = TOOL_SANDBOX_FILES,
+                DisplayName        = "沙箱工作区文件操作",
+                Description        = "查看、读取、写入或删除当前对话沙箱虚拟文件系统（/work 与 /inbox）中的文件与目录，也可获取沙箱内可用 PTC/外部工具的 TypeScript/Python 声明存根（action=stubs）。",
+                ParametersSchema   = BuildFilesSchema(),
+                IsReadOnly         = false,
+                DefaultHostEnabled = true,
+                AllowedSessions    = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync       = ExecuteFilesAsync
             }
         ];
 
@@ -65,11 +66,11 @@ public sealed class GeminiSandboxTools
         if (!_manager.IsEnabled)
             return AgentToolResult.Failure("沙箱功能当前未启用，请在管理面板中开启后再使用。");
 
-        string code = ReadString(arguments, "code");
+        string code = AgentToolArgReader.ReadString(arguments, "code");
         if (code.Length == 0)
             return AgentToolResult.Failure("缺少必填参数 code（要执行的脚本或命令）");
 
-        string tier = ReadString(arguments, "tier").ToLowerInvariant();
+        string tier = AgentToolArgReader.ReadString(arguments, "tier").ToLowerInvariant();
         if (tier.Length == 0)
             tier = "ts";
         if (tier is not ("ts" or "js" or "py" or "bash" or "l3"))
@@ -97,13 +98,13 @@ public sealed class GeminiSandboxTools
         }
 
         GeminiSandboxSettingsRecord settings = _manager.CurrentSettings;
-        int requestedTimeout = TryReadInt(arguments, "timeout_seconds") ?? settings.ExecTimeoutSeconds;
+        int requestedTimeout = AgentToolArgReader.TryReadInt(arguments, "timeout_seconds", allowString: true) ?? settings.ExecTimeoutSeconds;
         int clampedTimeout = Math.Clamp(requestedTimeout, 1, Math.Clamp(settings.ExecTimeoutSeconds, 5, 600));
-        string cwd = ReadString(arguments, "cwd");
+        string cwd = AgentToolArgReader.ReadString(arguments, "cwd");
         if (cwd.Length == 0) cwd = "/work";
 
-        bool atomic = ReadBool(arguments, "atomic", defaultValue: false);
-        string stdinText = ReadString(arguments, "stdin");
+        bool atomic = AgentToolArgReader.ReadBool(arguments, "atomic", defaultValue: false);
+        string stdinText = AgentToolArgReader.ReadString(arguments, "stdin");
         byte[]? stdinBytes = stdinText.Length > 0 ? Encoding.UTF8.GetBytes(stdinText) : null;
 
         NanocellExecResult result;
@@ -165,7 +166,7 @@ public sealed class GeminiSandboxTools
         if (binding is null)
             return Task.FromResult(AgentToolResult.Failure("当前对话轮未绑定沙箱上下文。"));
 
-        string action = ReadString(arguments, "action").ToLowerInvariant();
+        string action = AgentToolArgReader.ReadString(arguments, "action").ToLowerInvariant();
         if (action.Length == 0)
             return Task.FromResult(AgentToolResult.Failure("缺少必填参数 action（list、read、write、stat、delete、stubs）"));
 
@@ -189,7 +190,7 @@ public sealed class GeminiSandboxTools
             {
                 case "stubs":
                 {
-                    string lang = ReadString(arguments, "lang").ToLowerInvariant();
+                    string lang = AgentToolArgReader.ReadString(arguments, "lang").ToLowerInvariant();
                     if (lang != "py") lang = "ts";
                     string stubs = session.GenerateStubs(lang);
                     return Task.FromResult(AgentToolResult.Success(stubs));
@@ -197,7 +198,7 @@ public sealed class GeminiSandboxTools
 
                 case "list":
                 {
-                    string path = ReadString(arguments, "path");
+                    string path = AgentToolArgReader.ReadString(arguments, "path");
                     if (path.Length == 0) path = "/work";
                     NanocellVfsDirEntry[] entries = session.ListDir(path);
                     return Task.FromResult(AgentToolResult.Success(JsonSerializer.Serialize(new { path, entries })));
@@ -205,7 +206,7 @@ public sealed class GeminiSandboxTools
 
                 case "stat":
                 {
-                    string path = ReadString(arguments, "path");
+                    string path = AgentToolArgReader.ReadString(arguments, "path");
                     if (path.Length == 0) return Task.FromResult(AgentToolResult.Failure("缺少 path 参数"));
                     NanocellVfsStat st = session.Stat(path);
                     return Task.FromResult(AgentToolResult.Success(JsonSerializer.Serialize(new { path, stat = st })));
@@ -213,8 +214,25 @@ public sealed class GeminiSandboxTools
 
                 case "read":
                 {
-                    string path = ReadString(arguments, "path");
+                    string path = AgentToolArgReader.ReadString(arguments, "path");
                     if (path.Length == 0) return Task.FromResult(AgentToolResult.Failure("缺少 path 参数"));
+                    NanocellVfsStat st = session.Stat(path);
+                    if (!string.Equals(st.Type, "file", StringComparison.OrdinalIgnoreCase))
+                        return Task.FromResult(AgentToolResult.Failure($"{path} 不是普通文件"));
+                    if (st.Size > MAX_STAT_READ_BYTES)
+                    {
+                        return Task.FromResult(
+                            AgentToolResult.Success(
+                                JsonSerializer.Serialize(
+                                    new
+                                    {
+                                        path,
+                                        bytes     = st.Size,
+                                        truncated = true,
+                                        note      = "文件超过 4 MiB，跳过整文件加载；请改用 gemini_sandbox_exec 在沙箱内按需分片读取。"
+                                    })));
+                    }
+
                     byte[] bytes = session.ReadFile(path);
                     if (bytes.Length > MAX_READ_TEXT_BYTES)
                     {
@@ -225,7 +243,7 @@ public sealed class GeminiSandboxTools
                                     new
                                     {
                                         path,
-                                        bytes = bytes.Length,
+                                        bytes     = bytes.Length,
                                         truncated = true,
                                         preview
                                     })));
@@ -236,9 +254,9 @@ public sealed class GeminiSandboxTools
 
                 case "write":
                 {
-                    string path = ReadString(arguments, "path");
+                    string path = AgentToolArgReader.ReadString(arguments, "path");
                     if (path.Length == 0) return Task.FromResult(AgentToolResult.Failure("缺少 path 参数"));
-                    string content = ReadString(arguments, "content", trim: false);
+                    string content = AgentToolArgReader.ReadString(arguments, "content", trim: false);
                     byte[] bytes = Encoding.UTF8.GetBytes(content);
                     session.WriteFile(path, bytes, recursive: true);
                     return Task.FromResult(
@@ -248,9 +266,9 @@ public sealed class GeminiSandboxTools
 
                 case "delete":
                 {
-                    string path = ReadString(arguments, "path");
+                    string path = AgentToolArgReader.ReadString(arguments, "path");
                     if (path.Length == 0) return Task.FromResult(AgentToolResult.Failure("缺少 path 参数"));
-                    bool recursive = ReadBool(arguments, "recursive", defaultValue: false);
+                    bool recursive = AgentToolArgReader.ReadBool(arguments, "recursive", defaultValue: false);
                     session.Remove(path, recursive, force: true);
                     return Task.FromResult(AgentToolResult.Success(JsonSerializer.Serialize(new { path, deleted = true })));
                 }
@@ -357,35 +375,4 @@ public sealed class GeminiSandboxTools
             },
             ["required"] = new JsonArray("action")
         };
-
-    private static string ReadString(JsonElement obj, string name, bool trim = true)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop) || prop.ValueKind != JsonValueKind.String)
-            return string.Empty;
-        string raw = prop.GetString() ?? string.Empty;
-        return trim ? raw.Trim() : raw;
-    }
-
-    private static int? TryReadInt(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int v))
-            return v;
-        if (prop.ValueKind == JsonValueKind.String && int.TryParse(prop.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int s))
-            return s;
-        return null;
-    }
-
-    private static bool ReadBool(JsonElement obj, string name, bool defaultValue)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return defaultValue;
-        return prop.ValueKind switch
-        {
-            JsonValueKind.True  => true,
-            JsonValueKind.False => false,
-            _                   => defaultValue
-        };
-    }
 }
