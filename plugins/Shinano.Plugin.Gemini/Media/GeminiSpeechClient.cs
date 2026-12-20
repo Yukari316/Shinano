@@ -38,7 +38,7 @@ public sealed class GeminiSpeechClient : IDisposable
     private readonly HttpClient                     _http;
     private readonly Lock                           _cacheLock = new();
     private          VoiceCatalogCache?             _voiceCache;
-    private          int                            _fileSequence;
+    private          ulong                          _fileSequence;
 
     /// <summary>创建默认 GPT-SoVITS 客户端。</summary>
     public GeminiSpeechClient(
@@ -64,7 +64,7 @@ public sealed class GeminiSpeechClient : IDisposable
         _logger        = logger;
         _http          = handler is not null
             ? new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan }
-            : new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            : GeminiHttpHelpers.CreatePooledHttpClient();
     }
 
     /// <summary>构造向宿主登记的全部 GPT-SoVITS Agent 工具定义。</summary>
@@ -82,23 +82,25 @@ public sealed class GeminiSpeechClient : IDisposable
             },
             new AgentToolDefinition
             {
-                Name             = TOOL_TTS_SYNTHESIZE,
-                DisplayName      = "语音合成（GPT-SoVITS）",
-                Description      = "调用 GPT-SoVITS 将文本合成为语音文件并保存到沙箱 VFS（默认 /work/tts_*.mp3），随后可用 gemini_send_message 的 audio 类型发送到聊天。",
-                ParametersSchema = BuildSynthesizeSchema(),
-                IsReadOnly       = false,
-                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
-                ExecuteAsync     = ExecuteSynthesizeToolAsync
+                Name               = TOOL_TTS_SYNTHESIZE,
+                DisplayName        = "语音合成（GPT-SoVITS）",
+                Description        = "调用 GPT-SoVITS 将文本合成为语音文件并保存到沙箱 VFS（默认 /work/tts_*.mp3），随后可用 gemini_send_message 的 audio 类型发送到聊天。",
+                ParametersSchema   = BuildSynthesizeSchema(),
+                IsReadOnly         = false,
+                DefaultHostEnabled = true,
+                AllowedSessions    = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync       = ExecuteSynthesizeToolAsync
             },
             new AgentToolDefinition
             {
-                Name             = TOOL_TTS_CLONE,
-                DisplayName      = "参考音频即时音色克隆（GPT-SoVITS）",
-                Description      = "使用沙箱中已有的参考音频与参考文本，通过 GPT-SoVITS 即时克隆音色并合成目标语音写入沙箱（仅当管理面板显式开启音色克隆时可用）。",
-                ParametersSchema = BuildCloneSchema(),
-                IsReadOnly       = false,
-                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
-                ExecuteAsync     = ExecuteCloneToolAsync
+                Name               = TOOL_TTS_CLONE,
+                DisplayName        = "参考音频即时音色克隆（GPT-SoVITS）",
+                Description        = "使用沙箱中已有的参考音频与参考文本，通过 GPT-SoVITS 即时克隆音色并合成目标语音写入沙箱（仅当管理面板显式开启音色克隆时可用）。",
+                ParametersSchema   = BuildCloneSchema(),
+                IsReadOnly         = false,
+                DefaultHostEnabled = true,
+                AllowedSessions    = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync       = ExecuteCloneToolAsync
             }
         ];
 
@@ -138,33 +140,6 @@ public sealed class GeminiSpeechClient : IDisposable
                 Message = $"连接失败：{exception.Message}"
             };
         }
-    }
-
-    /// <summary>拉取 GPT-SoVITS 可用音色集合（<c>GET /v1/models</c>）。</summary>
-    public async Task<IReadOnlyList<string>> ListModelsAsync(string baseUrl, int timeoutSeconds, CancellationToken ct)
-    {
-        string root = NormalizeBaseUrl(baseUrl);
-        if (root.Length == 0) return [];
-
-        using CancellationTokenSource cts = CreateTimeoutCts(timeoutSeconds, ct);
-        using HttpResponseMessage resp = await _http.GetAsync($"{root}/v1/models", cts.Token);
-        string body = await resp.Content.ReadAsStringAsync(cts.Token);
-        if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"拉取音色集合失败（HTTP {(int)resp.StatusCode}）：{TrimSnippet(body)}");
-
-        List<string> models = [];
-        using JsonDocument doc = JsonDocument.Parse(body);
-        if (doc.RootElement.TryGetProperty("data", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
-        {
-            foreach (JsonElement item in arr.EnumerateArray())
-            {
-                string id = ReadString(item, "id");
-                if (id.Length > 0 && !models.Contains(id, StringComparer.OrdinalIgnoreCase))
-                    models.Add(id);
-            }
-        }
-
-        return models;
     }
 
     /// <summary>查询并按关键字过滤、分页返回 GPT-SoVITS 音色目录（<c>GET /v1/audio/voices</c>，带 60 秒内存缓存）。</summary>
@@ -330,7 +305,7 @@ public sealed class GeminiSpeechClient : IDisposable
     /// <inheritdoc />
     public void Dispose() => _http.Dispose();
 
-    private async Task<AgentToolResult> ExecuteListVoicesToolAsync(
+    internal async Task<AgentToolResult> ExecuteListVoicesToolAsync(
         AgentToolInvocationContext context,
         JsonElement                arguments,
         CancellationToken          cancellationToken)
@@ -339,10 +314,10 @@ public sealed class GeminiSpeechClient : IDisposable
         if (!settings.Enabled || string.IsNullOrWhiteSpace(settings.BaseUrl))
             return AgentToolResult.Failure("语音合成（GPT-SoVITS）当前未启用或未配置服务地址。");
 
-        string query = ReadString(arguments, "query");
-        string model = ReadString(arguments, "model");
-        int offset = Math.Max(0, TryReadInt(arguments, "offset") ?? 0);
-        int limit = Math.Clamp(TryReadInt(arguments, "limit") ?? DEFAULT_VOICE_LIMIT, 1, 50);
+        string query = AgentToolArgReader.ReadString(arguments, "query");
+        string model = AgentToolArgReader.ReadString(arguments, "model");
+        int offset = Math.Max(0, AgentToolArgReader.TryReadInt(arguments, "offset") ?? 0);
+        int limit = Math.Clamp(AgentToolArgReader.TryReadInt(arguments, "limit") ?? DEFAULT_VOICE_LIMIT, 1, 50);
 
         try
         {
@@ -375,7 +350,7 @@ public sealed class GeminiSpeechClient : IDisposable
         }
     }
 
-    private async Task<AgentToolResult> ExecuteSynthesizeToolAsync(
+    internal async Task<AgentToolResult> ExecuteSynthesizeToolAsync(
         AgentToolInvocationContext context,
         JsonElement                arguments,
         CancellationToken          cancellationToken)
@@ -383,24 +358,30 @@ public sealed class GeminiSpeechClient : IDisposable
         GeminiSpeechSettingsRecord settings = _settingsStore?.Current ?? new GeminiSpeechSettingsRecord();
         if (!settings.Enabled || string.IsNullOrWhiteSpace(settings.BaseUrl))
             return AgentToolResult.Failure("语音合成（GPT-SoVITS）当前未启用或未配置服务地址。");
+        if (!_sandbox.IsEnabled)
+            return AgentToolResult.Failure("语音合成需要沙箱工作区暂存音频文件，但沙箱当前已在面板停用。");
 
-        string text = ReadString(arguments, "text");
+        TurnSandboxBinding? binding = _sandbox.TryGetTurnBinding(context.TurnId);
+        if (binding is null)
+            return AgentToolResult.Failure("当前对话轮未绑定沙箱上下文，无法保存合成语音。");
+
+        string text = AgentToolArgReader.ReadString(arguments, "text");
         if (text.Length == 0)
             return AgentToolResult.Failure("缺少必填参数 text");
         if (text.Length > settings.MaxCharacters)
             return AgentToolResult.Failure($"待合成文本长度（{text.Length} 字）超出单次上限（{settings.MaxCharacters} 字）");
 
-        string model = ReadString(arguments, "model");
+        string model = AgentToolArgReader.ReadString(arguments, "model");
         if (model.Length == 0) model = settings.DefaultModel ?? "default";
-        string voice = ReadString(arguments, "voice");
+        string voice = AgentToolArgReader.ReadString(arguments, "voice");
         if (voice.Length == 0) voice = settings.DefaultVoice ?? string.Empty;
         if (voice.Length == 0)
             return AgentToolResult.Failure("未指定音色且未在面板配置默认音色，请先调用 gemini_tts_list_voices 选择音色");
 
-        string format = ReadString(arguments, "format").ToLowerInvariant();
+        string format = AgentToolArgReader.ReadString(arguments, "format").ToLowerInvariant();
         if (format.Length == 0) format = settings.ResponseFormat ?? "mp3";
-        double speed = TryReadDouble(arguments, "speed") ?? settings.Speed;
-        string textLang = ReadString(arguments, "text_lang");
+        double speed = AgentToolArgReader.TryReadDouble(arguments, "speed") ?? settings.Speed;
+        string textLang = AgentToolArgReader.ReadString(arguments, "text_lang");
 
         try
         {
@@ -415,8 +396,13 @@ public sealed class GeminiSpeechClient : IDisposable
                 settings.TimeoutSeconds,
                 cancellationToken);
 
-            string outputPath = ResolveOutputPath(ReadString(arguments, "output_path"), format);
-            WriteAudioToSandbox(context, outputPath, audio.AudioBytes);
+            string outputPath = ResolveOutputPath(AgentToolArgReader.ReadString(arguments, "output_path"), format);
+            ManagedSandboxSession session = _sandbox.GetOrCreateSession(
+                binding.SessionKey,
+                binding.ActiveTools,
+                binding.IncomingAttachments,
+                binding.InvocationContext);
+            session.WriteFile(outputPath, audio.AudioBytes, recursive: true);
 
             return AgentToolResult.Success(
                 JsonSerializer.Serialize(
@@ -436,7 +422,7 @@ public sealed class GeminiSpeechClient : IDisposable
         }
     }
 
-    private async Task<AgentToolResult> ExecuteCloneToolAsync(
+    internal async Task<AgentToolResult> ExecuteCloneToolAsync(
         AgentToolInvocationContext context,
         JsonElement                arguments,
         CancellationToken          cancellationToken)
@@ -446,31 +432,44 @@ public sealed class GeminiSpeechClient : IDisposable
             return AgentToolResult.Failure("语音合成（GPT-SoVITS）当前未启用或未配置服务地址。");
         if (!settings.AllowVoiceClone)
             return AgentToolResult.Failure("即时参考音频克隆功能已关闭，如需使用请由管理员在 Gemini 面板中显式开启。");
+        if (!_sandbox.IsEnabled)
+            return AgentToolResult.Failure("即时参考音频克隆需要沙箱工作区，但沙箱当前已在面板停用。");
 
-        string text = ReadString(arguments, "text");
-        string promptText = ReadString(arguments, "prompt_text");
-        string refAudioPath = ReadString(arguments, "ref_audio_path");
+        string text = AgentToolArgReader.ReadString(arguments, "text");
+        string promptText = AgentToolArgReader.ReadString(arguments, "prompt_text");
+        string refAudioPath = AgentToolArgReader.ReadString(arguments, "ref_audio_path");
         if (text.Length == 0 || promptText.Length == 0 || refAudioPath.Length == 0)
             return AgentToolResult.Failure("必须提供 text、prompt_text 与 ref_audio_path（沙箱内参考音频路径）");
         if (text.Length > settings.MaxCharacters)
             return AgentToolResult.Failure($"待合成文本长度超出单次上限（{settings.MaxCharacters} 字）");
 
-        string textLang = ReadString(arguments, "text_lang");
+        string textLang = AgentToolArgReader.ReadString(arguments, "text_lang");
         if (textLang.Length == 0) textLang = "auto";
-        string promptLang = ReadString(arguments, "prompt_lang");
+        string promptLang = AgentToolArgReader.ReadString(arguments, "prompt_lang");
         if (promptLang.Length == 0) promptLang = "auto";
-        string format = ReadString(arguments, "format").ToLowerInvariant();
+        string format = AgentToolArgReader.ReadString(arguments, "format").ToLowerInvariant();
         if (format.Length == 0) format = settings.ResponseFormat ?? "mp3";
-        double speed = TryReadDouble(arguments, "speed") ?? settings.Speed;
-        string speaker = ReadString(arguments, "speaker");
+        double speed = AgentToolArgReader.TryReadDouble(arguments, "speed") ?? settings.Speed;
+        string speaker = AgentToolArgReader.ReadString(arguments, "speaker");
 
         TurnSandboxBinding? binding = _sandbox.TryGetTurnBinding(context.TurnId);
         if (binding is null)
             return AgentToolResult.Failure("当前对话轮未绑定沙箱工作区");
 
-        ManagedSandboxSession? session = _sandbox.TryGetExistingSession(binding.SessionKey);
-        if (session is null)
-            return AgentToolResult.Failure($"找不到参考音频 {refAudioPath}（沙箱工作区尚未初始化）");
+        ManagedSandboxSession session;
+        try
+        {
+            // 按需创建并同步本轮 /inbox/ 附件，确保新会话首轮或第 2 轮直接克隆参考音频时即可读取最新文件。
+            session = _sandbox.GetOrCreateSession(
+                binding.SessionKey,
+                binding.ActiveTools,
+                binding.IncomingAttachments,
+                binding.InvocationContext);
+        }
+        catch (Exception exception)
+        {
+            return AgentToolResult.Failure($"初始化沙箱工作区失败：{exception.Message}");
+        }
 
         byte[] refBytes;
         try
@@ -498,7 +497,7 @@ public sealed class GeminiSpeechClient : IDisposable
                 settings.TimeoutSeconds,
                 cancellationToken);
 
-            string outputPath = ResolveOutputPath(ReadString(arguments, "output_path"), format);
+            string outputPath = ResolveOutputPath(AgentToolArgReader.ReadString(arguments, "output_path"), format);
             session.WriteFile(outputPath, audio.AudioBytes, recursive: true);
 
             return AgentToolResult.Success(
@@ -517,24 +516,12 @@ public sealed class GeminiSpeechClient : IDisposable
         }
     }
 
-    private void WriteAudioToSandbox(AgentToolInvocationContext context, string outputPath, byte[] bytes)
-    {
-        TurnSandboxBinding binding = _sandbox.TryGetTurnBinding(context.TurnId)
-            ?? throw new InvalidOperationException("当前对话轮未绑定沙箱上下文，无法保存合成语音");
-        ManagedSandboxSession session = _sandbox.GetOrCreateSession(
-            binding.SessionKey,
-            binding.ActiveTools,
-            binding.IncomingAttachments,
-            binding.InvocationContext);
-        session.WriteFile(outputPath, bytes, recursive: true);
-    }
-
     private string ResolveOutputPath(string requested, string format)
     {
         if (requested.Length > 0 && requested.StartsWith('/'))
             return requested;
 
-        int seq = Interlocked.Increment(ref _fileSequence);
+        ulong seq = Interlocked.Increment(ref _fileSequence);
         string ext = format is "wav" or "ogg" or "opus" or "aac" or "flac" ? format : "mp3";
         return string.Create(CultureInfo.InvariantCulture, $"/work/tts_{seq}.{ext}");
     }
@@ -587,17 +574,17 @@ public sealed class GeminiSpeechClient : IDisposable
                 }
 
                 if (item.ValueKind != JsonValueKind.Object) continue;
-                string id = ReadString(item, "voice_id");
-                if (id.Length == 0) id = ReadString(item, "id");
-                if (id.Length == 0) id = ReadString(item, "name");
+                string id = AgentToolArgReader.ReadString(item, "voice_id");
+                if (id.Length == 0) id = AgentToolArgReader.ReadString(item, "id");
+                if (id.Length == 0) id = AgentToolArgReader.ReadString(item, "name");
                 if (id.Length == 0) continue;
 
-                string model = ReadString(item, "model");
+                string model = AgentToolArgReader.ReadString(item, "model");
                 if (model.Length == 0) model = "default";
                 string dedupKey = $"{model}|{id}";
                 if (!seen.Add(dedupKey)) continue;
 
-                string name = ReadString(item, "name");
+                string name = AgentToolArgReader.ReadString(item, "name");
                 if (name.Length == 0) name = id;
                 items.Add(
                     new SpeechVoiceInfo
@@ -605,8 +592,8 @@ public sealed class GeminiSpeechClient : IDisposable
                         Id          = id,
                         Name        = name,
                         Model       = model,
-                        TaskMode    = ReadString(item, "task_mode"),
-                        Description = ReadString(item, "description")
+                        TaskMode    = AgentToolArgReader.ReadString(item, "task_mode"),
+                        Description = AgentToolArgReader.ReadString(item, "description")
                     });
             }
         }
@@ -699,31 +686,6 @@ public sealed class GeminiSpeechClient : IDisposable
             },
             ["required"] = new JsonArray("text", "prompt_text", "ref_audio_path")
         };
-
-    private static string ReadString(JsonElement obj, string name) =>
-        obj.ValueKind == JsonValueKind.Object
-        && obj.TryGetProperty(name, out JsonElement prop)
-        && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString()?.Trim() ?? string.Empty
-            : string.Empty;
-
-    private static int? TryReadInt(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int v))
-            return v;
-        return null;
-    }
-
-    private static double? TryReadDouble(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out double v))
-            return v;
-        return null;
-    }
 
     private sealed class VoiceCatalogCache
     {

@@ -46,11 +46,16 @@ public sealed class GeminiToolExecutor
     }
 
     /// <summary>创建仅含基础依赖的工具循环执行器（兼容现有单元测试）。</summary>
-    internal GeminiToolExecutor(GeminiApiClient api, TimeProvider time, ILogger<GeminiToolExecutor> logger)
+    internal GeminiToolExecutor(
+        GeminiApiClient             api,
+        TimeProvider                time,
+        ILogger<GeminiToolExecutor> logger,
+        GeminiFilesClient?          filesClient = null)
     {
-        _api    = api;
-        _time   = time;
-        _logger = logger;
+        _api         = api;
+        _filesClient = filesClient;
+        _time        = time;
+        _logger      = logger;
     }
 
     /// <summary>执行一次可能包含多步 Tool Call 的完整对话轮，返回汇总后的最终响应与累加费用。</summary>
@@ -206,10 +211,9 @@ public sealed class GeminiToolExecutor
         foreach (GeminiFunctionCall call in calls)
             executed.Add(await ExecuteSingleCallAsync(call, toolMap, invocationContext, deadline, cancellationToken));
 
-        List<GeminiMediaPart>[] groupedUriMedia = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart>())];
-        List<GeminiMediaPart>[] groupedInlineNonImage = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart>())];
+        List<GeminiMediaPart?>[] orderedMedia = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart?>())];
         List<IndexedMedia> inlineImages = [];
-        List<(int ExecIndex, int Key)> inlineImageOwners = [];
+        List<(int ExecIndex, int SlotIndex, int Key)> inlineImageOwners = [];
         long inlineNonImageBytes = 0;
 
         for (int execIndex = 0; execIndex < executed.Count; execIndex++)
@@ -229,16 +233,36 @@ public sealed class GeminiToolExecutor
 
             foreach (GeminiMediaPart candidate in candidates)
             {
+                int slotIndex = orderedMedia[execIndex].Count;
+                orderedMedia[execIndex].Add(null);
+
                 GeminiMediaPart? prepared = candidate;
                 if (_filesClient is not null && sessionKey is { } key)
                 {
-                    prepared = await _filesClient.UploadOrFallbackAsync(
-                        key,
-                        requestContext.BaseUrl,
-                        requestContext.ProxyUrl,
-                        requestContext.ApiKey,
-                        candidate,
-                        cancellationToken);
+                    TimeSpan remaining = deadline - _time.GetUtcNow();
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        prepared = candidate.Data.Length <= GeminiApiClient.MAX_INLINE_MEDIA_BYTES ? candidate : null;
+                    }
+                    else
+                    {
+                        using CancellationTokenSource uploadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        uploadCts.CancelAfter(remaining);
+                        try
+                        {
+                            prepared = await _filesClient.UploadOrFallbackAsync(
+                                key,
+                                requestContext.BaseUrl,
+                                requestContext.ProxyUrl,
+                                requestContext.ApiKey,
+                                candidate,
+                                uploadCts.Token);
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            prepared = candidate.Data.Length <= GeminiApiClient.MAX_INLINE_MEDIA_BYTES ? candidate : null;
+                        }
+                    }
                 }
 
                 if (prepared is null)
@@ -246,7 +270,7 @@ public sealed class GeminiToolExecutor
 
                 if (!string.IsNullOrWhiteSpace(prepared.FileUri))
                 {
-                    groupedUriMedia[execIndex].Add(prepared);
+                    orderedMedia[execIndex][slotIndex] = prepared;
                 }
                 else if (prepared.Kind == GeminiMediaKind.Image)
                 {
@@ -257,12 +281,12 @@ public sealed class GeminiToolExecutor
                             Key   = idxKey,
                             Media = prepared
                         });
-                    inlineImageOwners.Add((execIndex, idxKey));
+                    inlineImageOwners.Add((execIndex, slotIndex, idxKey));
                 }
                 else if (inlineNonImageBytes + prepared.Data.Length <= GeminiApiClient.MAX_INLINE_MEDIA_BYTES)
                 {
                     inlineNonImageBytes += prepared.Data.Length;
-                    groupedInlineNonImage[execIndex].Add(prepared);
+                    orderedMedia[execIndex][slotIndex] = prepared;
                 }
             }
         }
@@ -279,26 +303,25 @@ public sealed class GeminiToolExecutor
             };
 
         Dictionary<int, GeminiMediaPart> keptByKey = budgeted.KeptHistoryImages.ToDictionary(item => item.Key, item => item.Media);
-        List<GeminiMediaPart>[] groupedImages = [.. Enumerable.Range(0, executed.Count).Select(_ => new List<GeminiMediaPart>())];
-        foreach ((int execIndex, int key) in inlineImageOwners)
+        foreach ((int execIndex, int slotIndex, int key) in inlineImageOwners)
         {
             if (keptByKey.TryGetValue(key, out GeminiMediaPart? kept))
-                groupedImages[execIndex].Add(kept);
+                orderedMedia[execIndex][slotIndex] = kept;
         }
 
         List<GeminiFunctionResultPart> parts = new(executed.Count);
         for (int i = 0; i < executed.Count; i++)
         {
             RawToolExecution item = executed[i];
-            List<GeminiMediaPart> extraMedia = [.. groupedUriMedia[i], .. groupedInlineNonImage[i]];
+            List<GeminiMediaPart> finalMedia = [.. orderedMedia[i].OfType<GeminiMediaPart>()];
             parts.Add(
                 new GeminiFunctionResultPart
                 {
                     CallId  = item.CallId,
                     Name    = item.Name,
                     Text    = item.Text,
-                    Images  = groupedImages[i],
-                    Media   = extraMedia,
+                    Images  = [],
+                    Media   = finalMedia,
                     IsError = item.IsError
                 });
         }

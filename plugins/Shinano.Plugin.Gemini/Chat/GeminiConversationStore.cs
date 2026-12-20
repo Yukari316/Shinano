@@ -105,36 +105,41 @@ public sealed class GeminiConversationStore
             if (session.Version != lease.SessionVersion)
             {
                 session.InFlight = false;
-                if (session.CompletedTurns == 0) _sessions.Remove(key);
-                return;
-            }
-
-            if (lease.ResetPrevious)
-            {
-                session.LastInteractionId = null;
-                session.CompletedTurns = 0;
-                session.CumulativeTotalTokens = 0;
-                session.HistoryWatermark = null;
-                session.ConsumedMessageIds.Clear();
-                session.ConsumedOrder.Clear();
-            }
-
-            session.CompletedTurns++;
-            session.CumulativeTotalTokens += addedTokens;
-            if (session.CompletedTurns >= lease.TurnLimit)
-            {
-                _sessions.Remove(key);
-                notifyDisposed = true;
+                if (session.CompletedTurns == 0)
+                {
+                    _sessions.Remove(key);
+                    notifyDisposed = true;
+                }
             }
             else
             {
-                session.LastInteractionId = interactionId;
-                session.LastReplyAt = now;
-                if (newHistoryWatermark is { } watermark)
-                    session.HistoryWatermark = watermark;
-                if (consumedMessageIds is not null)
-                    RecordConsumedMessageIds(session, consumedMessageIds);
-                session.InFlight = false;
+                if (lease.ResetPrevious)
+                {
+                    session.LastInteractionId = null;
+                    session.CompletedTurns = 0;
+                    session.CumulativeTotalTokens = 0;
+                    session.HistoryWatermark = null;
+                    session.ConsumedMessageIds.Clear();
+                    session.ConsumedOrder.Clear();
+                }
+
+                session.CompletedTurns++;
+                session.CumulativeTotalTokens += addedTokens;
+                if (session.CompletedTurns >= lease.TurnLimit)
+                {
+                    _sessions.Remove(key);
+                    notifyDisposed = true;
+                }
+                else
+                {
+                    session.LastInteractionId = interactionId;
+                    session.LastReplyAt = now;
+                    if (newHistoryWatermark is { } watermark)
+                        session.HistoryWatermark = watermark;
+                    if (consumedMessageIds is not null)
+                        RecordConsumedMessageIds(session, consumedMessageIds);
+                    session.InFlight = false;
+                }
             }
         }
 

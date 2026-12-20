@@ -53,9 +53,6 @@ public sealed class GeminiMediaPart
     /// <summary>Gemini Files API 返回的远端文件 URI；非空时 Interactions API 仅传递 URI 引用而不内联 base64。</summary>
     public string? FileUri { get; init; }
 
-    /// <summary>Gemini Files API 文件资源名（如 <c>files/abc123</c>），供会话结束时按需清理。</summary>
-    public string? RemoteFileName { get; init; }
-
     /// <summary>原始文件名或展示名（可选）。</summary>
     public string? DisplayName { get; init; }
 }

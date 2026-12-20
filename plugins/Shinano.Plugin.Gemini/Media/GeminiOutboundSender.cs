@@ -78,13 +78,14 @@ public sealed class GeminiOutboundSender
     public AgentToolDefinition CreateDefinition() =>
         new()
         {
-            Name             = TOOL_SEND_MESSAGE,
-            DisplayName      = "发送富媒体与结构化消息",
-            Description      = "向当前群聊或好友私聊发送一条或多条结构化内容，支持纯文本（text）、终末地 Markdown 长文卡片（markdown_card）、沙箱生成的图片/GIF 动图（image）、语音消息（audio，独立发送）以及群/私聊文件（file，独立上传）。调用此工具发出最终内容后，若无补充文字可直接结束本轮回答。",
-            ParametersSchema = BuildSchema(),
-            IsReadOnly       = false,
-            AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
-            ExecuteAsync     = ExecuteAsync
+            Name               = TOOL_SEND_MESSAGE,
+            DisplayName        = "发送富媒体与结构化消息",
+            Description        = "向当前群聊或好友私聊发送一条或多条结构化内容，支持纯文本（text）、终末地 Markdown 长文卡片（markdown_card）、沙箱生成的图片/GIF 动图（image）、语音消息（audio，独立发送）以及群/私聊文件（file，独立上传）。调用此工具发出最终内容后，若无补充文字可直接结束本轮回答。",
+            ParametersSchema   = BuildSchema(),
+            IsReadOnly         = false,
+            DefaultHostEnabled = true,
+            AllowedSessions    = AgentSessionKind.Group | AgentSessionKind.Private,
+            ExecuteAsync       = ExecuteAsync
         };
 
     /// <summary>为本轮对话开启出站计数追踪，并在轮次结束时清理。</summary>
@@ -156,47 +157,72 @@ public sealed class GeminiOutboundSender
         int maxFiles = Math.Clamp(settings.MaxFilesPerTurn, 1, 10);
         long maxFileBytes = (long)Math.Clamp(settings.MaxFileSizeMb, 1, 200) * 1024L * 1024L;
 
-        TurnOutboundState state = _turns.GetOrAdd(context.TurnId, static _ => new TurnOutboundState());
+        TurnOutboundState? state;
+        if (string.IsNullOrEmpty(context.TurnId))
+        {
+            // 未携带 TurnId 的孤立调用使用临时计数状态，绝不写入 _turns 避免字典永久泄漏。
+            state = new TurnOutboundState();
+        }
+        else if (!_turns.TryGetValue(context.TurnId, out state))
+        {
+            return AgentToolResult.Failure("当前对话轮已结束，取消迟到的出站发送。");
+        }
+
         List<object> sentReport = [];
 
         foreach (JsonElement item in items)
         {
             if (item.ValueKind != JsonValueKind.Object)
-                return AgentToolResult.Failure("items 中的每个元素必须是对象");
+                return AgentToolResult.Failure(FormatPartialFailure("items 中的每个元素必须是对象", sentReport.Count));
 
-            string type = ReadString(item, "type").ToLowerInvariant();
-            if (type.Length == 0)
-                return AgentToolResult.Failure("item 缺少 type 字段（text、markdown_card、image、audio、file）");
-
-            if (type == "file")
+            string type = AgentToolArgReader.ReadString(item, "type").ToLowerInvariant();
+            if (type is not ("text" or "markdown_card" or "image" or "audio" or "file"))
             {
-                if (!state.TryConsumeFile(maxFiles, maxMsgs))
+                string reason = type.Length == 0
+                    ? "item 缺少 type 字段（text、markdown_card、image、audio、file）"
+                    : $"不支持的出站类型：{type}";
+                return AgentToolResult.Failure(FormatPartialFailure(reason, sentReport.Count));
+            }
+
+            bool isFile = type == "file";
+            bool reserved = isFile
+                ? state.TryConsumeFile(maxFiles, maxMsgs)
+                : state.TryConsumeMessage(maxMsgs);
+            if (!reserved)
+            {
+                string quotaError = isFile
+                    ? $"已达到本轮发送配额上限（最多 {maxMsgs} 条消息 / {maxFiles} 个文件）"
+                    : $"已达到本轮消息发送条数上限（最多 {maxMsgs} 条）";
+                return AgentToolResult.Failure(FormatPartialFailure(quotaError, sentReport.Count));
+            }
+
+            (bool ok, string detail) outcome;
+            try
+            {
+                outcome = type switch
                 {
-                    return AgentToolResult.Failure(
-                        $"已达到本轮发送配额上限（最多 {maxMsgs} 条消息 / {maxFiles} 个文件），已发送 {sentReport.Count} 项。");
-                }
+                    "text"          => await SendTextAsync(api, context, item, cancellationToken),
+                    "markdown_card" => await SendMarkdownCardAsync(api, context, item, cancellationToken),
+                    "image"         => await SendImageAsync(api, context, item, maxFileBytes, cancellationToken),
+                    "audio"         => await SendAudioAsync(api, context, item, maxFileBytes, cancellationToken),
+                    "file"          => await SendFileAsync(api, context, item, maxFileBytes, cancellationToken),
+                    _               => (false, $"不支持的出站类型：{type}")
+                };
             }
-            else if (!state.TryConsumeMessage(maxMsgs))
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                return AgentToolResult.Failure(
-                    $"已达到本轮消息发送条数上限（最多 {maxMsgs} 条），已发送 {sentReport.Count} 项。");
+                _logger.LogWarning(exception, "发送富媒体出站项 {Type} 异常", type);
+                outcome = (false, exception.Message);
             }
 
-            (bool ok, string detail) = type switch
+            if (!outcome.ok)
             {
-                "text"          => await SendTextAsync(api, context, item, cancellationToken),
-                "markdown_card" => await SendMarkdownCardAsync(api, context, item, cancellationToken),
-                "image"         => await SendImageAsync(api, context, item, maxFileBytes, cancellationToken),
-                "audio"         => await SendAudioAsync(api, context, item, maxFileBytes, cancellationToken),
-                "file"          => await SendFileAsync(api, context, item, maxFileBytes, cancellationToken),
-                _               => (false, $"不支持的出站类型：{type}")
-            };
-
-            if (!ok)
-                return AgentToolResult.Failure($"发送 {type} 失败：{detail}");
+                state.ReleaseQuota(isFile);
+                return AgentToolResult.Failure(FormatPartialFailure($"发送 {type} 失败：{outcome.detail}", sentReport.Count));
+            }
 
             state.MarkDelivered();
-            sentReport.Add(new { type, status = "sent", detail });
+            sentReport.Add(new { type, status = "sent", detail = outcome.detail });
         }
 
         return AgentToolResult.Success(
@@ -208,13 +234,18 @@ public sealed class GeminiOutboundSender
                 }));
     }
 
+    private static string FormatPartialFailure(string reason, int alreadyDelivered) =>
+        alreadyDelivered > 0
+            ? $"{reason}（注意：本次调用前 {alreadyDelivered} 项已成功发出，请勿重复发送已发出的内容。）"
+            : reason;
+
     private async Task<(bool Ok, string Detail)> SendTextAsync(
         IBotApi                    api,
         AgentToolInvocationContext context,
         JsonElement                item,
         CancellationToken          ct)
     {
-        string text = ReadString(item, "text", trim: false);
+        string text = AgentToolArgReader.ReadString(item, "text", trim: false);
         if (string.IsNullOrWhiteSpace(text))
             return (false, "text 内容不能为空");
 
@@ -228,12 +259,12 @@ public sealed class GeminiOutboundSender
         JsonElement                item,
         CancellationToken          ct)
     {
-        string markdown = ReadString(item, "markdown", trim: false);
+        string markdown = AgentToolArgReader.ReadString(item, "markdown", trim: false);
         if (string.IsNullOrWhiteSpace(markdown))
             return (false, "markdown 内容不能为空");
 
-        string title = ReadString(item, "title");
-        string note = ReadString(item, "note");
+        string title = AgentToolArgReader.ReadString(item, "title");
+        string note = AgentToolArgReader.ReadString(item, "note");
         string finalMarkdown = title.Length > 0 ? $"# {title}\n\n{markdown}" : markdown;
         RenderedDocument rendered = await _images.RenderDocumentAsync(
             new DocumentCard
@@ -326,11 +357,10 @@ public sealed class GeminiOutboundSender
         if (bytes is null || path is null)
             return (false, error ?? "读取沙箱文件失败");
 
-        string fileName = ReadString(item, "file_name");
-        if (fileName.Length == 0)
-            fileName = Path.GetFileName(path);
-        if (string.IsNullOrWhiteSpace(fileName))
-            fileName = "artifact.bin";
+        string rawFileName = AgentToolArgReader.ReadString(item, "file_name");
+        if (rawFileName.Length == 0)
+            rawFileName = Path.GetFileName(path);
+        string fileName = GeminiHttpHelpers.SanitizeFileName(rawFileName, fallback: "artifact.bin");
 
         string ext = GeminiSilkDecoder.InferExtension(null, fileName, bytes);
         string mime = GuessMimeFromExtension(ext, "application/octet-stream");
@@ -350,7 +380,7 @@ public sealed class GeminiOutboundSender
         JsonElement                item,
         long                       maxBytes)
     {
-        string path = ReadString(item, "path");
+        string path = AgentToolArgReader.ReadString(item, "path");
         if (path.Length == 0)
             return (null, null, "缺少必填参数 path（沙箱 VFS 路径，如 /work/out.gif）");
 
@@ -358,9 +388,28 @@ public sealed class GeminiOutboundSender
         if (binding is null)
             return (null, null, "当前对话轮未绑定沙箱工作区");
 
-        ManagedSandboxSession? session = _sandbox.TryGetExistingSession(binding.SessionKey);
-        if (session is null)
-            return (null, null, $"当前会话尚未创建沙箱工作区，找不到文件 {path}");
+        ManagedSandboxSession? session;
+        if (path.StartsWith("/inbox/", StringComparison.Ordinal))
+        {
+            try
+            {
+                session = _sandbox.GetOrCreateSession(
+                    binding.SessionKey,
+                    binding.ActiveTools,
+                    binding.IncomingAttachments,
+                    binding.InvocationContext);
+            }
+            catch (Exception exception)
+            {
+                return (null, null, $"初始化沙箱工作区读取 {path} 失败：{exception.Message}");
+            }
+        }
+        else
+        {
+            session = _sandbox.TryGetExistingSession(binding.SessionKey);
+            if (session is null)
+                return (null, null, $"当前会话尚未创建沙箱工作区，找不到文件 {path}");
+        }
 
         try
         {
@@ -484,14 +533,6 @@ public sealed class GeminiOutboundSender
             ["required"] = new JsonArray("items")
         };
 
-    private static string ReadString(JsonElement obj, string name, bool trim = true)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop) || prop.ValueKind != JsonValueKind.String)
-            return string.Empty;
-        string raw = prop.GetString() ?? string.Empty;
-        return trim ? raw.Trim() : raw;
-    }
-
     internal void EndTurn(string turnId) => _turns.TryRemove(turnId, out _);
 }
 
@@ -532,6 +573,15 @@ public sealed class TurnOutboundState
             _filesConsumed++;
             _messagesConsumed++;
             return true;
+        }
+    }
+
+    internal void ReleaseQuota(bool isFile)
+    {
+        lock (_sync)
+        {
+            if (_messagesConsumed > 0) _messagesConsumed--;
+            if (isFile && _filesConsumed > 0) _filesConsumed--;
         }
     }
 

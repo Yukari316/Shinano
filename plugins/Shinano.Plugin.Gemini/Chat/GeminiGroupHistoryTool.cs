@@ -68,13 +68,13 @@ public sealed class GeminiGroupHistoryTool
         if (remainingTurnBudget <= 0)
             return AgentToolResult.Success($"本轮已达到群聊记录工具累计拉取上限（{MAX_TURN_MESSAGES} 条），请直接结合已有上下文回答。");
 
-        string mode = ReadString(arguments, "mode");
+        string mode = AgentToolArgReader.ReadString(arguments, "mode");
         if (mode.Length == 0)
             return AgentToolResult.Failure("缺少必填参数 mode（可选值：before、by_sender、around_message、around_sender_latest）");
 
         GeminiConfig config = _config.Value;
         string prefix = config.TriggerPrefix.Trim();
-        bool includeImages = ReadBool(arguments, "include_images", defaultValue: true);
+        bool includeImages = AgentToolArgReader.ReadBool(arguments, "include_images", defaultValue: true);
         int maxImages = includeImages ? Math.Clamp(config.HistoryMaxImages, 0, 30) : 0;
         IReadOnlyDictionary<long, string> memberNames = turnState?.MemberNames
                                                         ?? await _reader.GetMemberNamesAsync(context.GroupId, cancellationToken);
@@ -84,8 +84,8 @@ public sealed class GeminiGroupHistoryTool
         {
             case "before":
             {
-                int limit = Math.Min(Math.Clamp(ReadInt(arguments, "limit", DEFAULT_LIST_LIMIT), 1, MAX_CALL_MESSAGES), remainingTurnBudget);
-                long? beforeMessageId = TryReadInt64(arguments, "before_message_id");
+                int limit = Math.Min(Math.Clamp(AgentToolArgReader.ReadInt(arguments, "limit", DEFAULT_LIST_LIMIT, allowString: true), 1, MAX_CALL_MESSAGES), remainingTurnBudget);
+                long? beforeMessageId = AgentToolArgReader.TryReadInt64(arguments, "before_message_id", allowString: true);
                 ChatArchiveCursor? cursor = beforeMessageId is { } mid && mid > 0
                     ? await _reader.ResolveCursorByMessageIdAsync(context.GroupId, mid, cancellationToken)
                     : turnState?.GetOldestCursor();
@@ -108,11 +108,11 @@ public sealed class GeminiGroupHistoryTool
 
             case "by_sender":
             {
-                long senderId = TryReadInt64(arguments, "sender_id") ?? 0;
+                long senderId = AgentToolArgReader.TryReadInt64(arguments, "sender_id", allowString: true) ?? 0;
                 if (senderId <= 0)
                     return AgentToolResult.Failure("mode=by_sender 时必须提供有效的正整数 sender_id（QQ 号）");
 
-                int limit = Math.Min(Math.Clamp(ReadInt(arguments, "limit", DEFAULT_LIST_LIMIT), 1, MAX_CALL_MESSAGES), remainingTurnBudget);
+                int limit = Math.Min(Math.Clamp(AgentToolArgReader.ReadInt(arguments, "limit", DEFAULT_LIST_LIMIT, allowString: true), 1, MAX_CALL_MESSAGES), remainingTurnBudget);
                 draft = await _reader.FetchBySenderAsync(
                     context.GroupId,
                     senderId,
@@ -127,7 +127,7 @@ public sealed class GeminiGroupHistoryTool
 
             case "around_message":
             {
-                long anchorMessageId = TryReadInt64(arguments, "anchor_message_id") ?? 0;
+                long anchorMessageId = AgentToolArgReader.TryReadInt64(arguments, "anchor_message_id", allowString: true) ?? 0;
                 if (anchorMessageId <= 0)
                     return AgentToolResult.Failure("mode=around_message 时必须提供有效的正整数 anchor_message_id");
 
@@ -146,7 +146,7 @@ public sealed class GeminiGroupHistoryTool
 
             case "around_sender_latest":
             {
-                long senderId = TryReadInt64(arguments, "sender_id") ?? 0;
+                long senderId = AgentToolArgReader.TryReadInt64(arguments, "sender_id", allowString: true) ?? 0;
                 if (senderId <= 0)
                     return AgentToolResult.Failure("mode=around_sender_latest 时必须提供有效的正整数 sender_id（QQ 号）");
 
@@ -196,8 +196,8 @@ public sealed class GeminiGroupHistoryTool
     private static (int BeforeCount, int AfterCount) ResolveAroundCounts(JsonElement arguments, int remainingTurnBudget)
     {
         int maxTotal = Math.Min(MAX_CALL_MESSAGES, remainingTurnBudget);
-        int before = Math.Clamp(ReadInt(arguments, "before_count", DEFAULT_AROUND_COUNT), 0, MAX_AROUND_SIDE);
-        int after = Math.Clamp(ReadInt(arguments, "after_count", DEFAULT_AROUND_COUNT), 0, MAX_AROUND_SIDE);
+        int before = Math.Clamp(AgentToolArgReader.ReadInt(arguments, "before_count", DEFAULT_AROUND_COUNT, allowString: true), 0, MAX_AROUND_SIDE);
+        int after = Math.Clamp(AgentToolArgReader.ReadInt(arguments, "after_count", DEFAULT_AROUND_COUNT, allowString: true), 0, MAX_AROUND_SIDE);
         // 锚点本身占 1 条，确保 before + 1 + after 不超过本次允许返回的总条数。
         int sideBudget = Math.Max(0, maxTotal - 1);
         while (before + after > sideBudget)
@@ -266,45 +266,4 @@ public sealed class GeminiGroupHistoryTool
             },
             ["required"] = new JsonArray("mode")
         };
-
-    private static string ReadString(JsonElement arguments, string name) =>
-        arguments.ValueKind == JsonValueKind.Object
-        && arguments.TryGetProperty(name, out JsonElement element)
-        && element.ValueKind == JsonValueKind.String
-            ? element.GetString()?.Trim() ?? string.Empty
-            : string.Empty;
-
-    private static int ReadInt(JsonElement arguments, string name, int defaultValue)
-    {
-        if (arguments.ValueKind != JsonValueKind.Object || !arguments.TryGetProperty(name, out JsonElement element))
-            return defaultValue;
-        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out int parsed))
-            return parsed;
-        if (element.ValueKind == JsonValueKind.String && int.TryParse(element.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int fromString))
-            return fromString;
-        return defaultValue;
-    }
-
-    private static long? TryReadInt64(JsonElement arguments, string name)
-    {
-        if (arguments.ValueKind != JsonValueKind.Object || !arguments.TryGetProperty(name, out JsonElement element))
-            return null;
-        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt64(out long parsed))
-            return parsed;
-        if (element.ValueKind == JsonValueKind.String && long.TryParse(element.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long fromString))
-            return fromString;
-        return null;
-    }
-
-    private static bool ReadBool(JsonElement arguments, string name, bool defaultValue)
-    {
-        if (arguments.ValueKind != JsonValueKind.Object || !arguments.TryGetProperty(name, out JsonElement element))
-            return defaultValue;
-        return element.ValueKind switch
-        {
-            JsonValueKind.True  => true,
-            JsonValueKind.False => false,
-            _                   => defaultValue
-        };
-    }
 }

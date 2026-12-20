@@ -27,12 +27,10 @@ public sealed class GeminiInputReader : IDisposable
     /// <summary>单个附件允许下载的原始字节安全上限（50 MiB）。</summary>
     public const long MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024;
 
-    private const int BUFFER_BYTES = 81920;
-
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(45);
 
     private readonly ILogger<GeminiInputReader> _logger;
-    private readonly HttpClient                 _http = new() { Timeout = DownloadTimeout };
+    private readonly HttpClient                 _http = GeminiHttpHelpers.CreatePooledHttpClient(DownloadTimeout);
 
     /// <summary>创建输入读取器。</summary>
     public GeminiInputReader(ILogger<GeminiInputReader> logger) => _logger = logger;
@@ -96,16 +94,20 @@ public sealed class GeminiInputReader : IDisposable
         List<GeminiMediaPart> downloadedImages = new(imageSegments.Count);
         List<GeminiMediaPart> downloadedNativeMedia = [];
         List<GeminiIncomingAttachment> rawAttachments = [];
+        HashSet<string> usedInboxNames = new(StringComparer.OrdinalIgnoreCase);
         int attachmentIndex = 0;
 
         foreach (ImageSegment segment in imageSegments)
         {
-            (byte[]? raw, string? contentType, string? error) = await DownloadRawAsync(
-                await ResolveImageUrlAsync(e, segment, cancellationToken),
+            string url = await GeminiHttpHelpers.ResolveTempUrlAsync(e.Api, segment.Url, segment.ResourceId, cancellationToken);
+            (byte[]? raw, string? contentType, string? error) = await GeminiHttpHelpers.DownloadBoundedAsync(
+                _http,
+                url,
                 MAX_DOWNLOAD_BYTES,
                 ReplyTexts.IMAGE_TOO_LARGE,
                 ReplyTexts.IMAGE_DOWNLOAD_FAILED,
-                cancellationToken);
+                cancellationToken,
+                _logger);
             if (raw is null)
             {
                 return new GeminiInputReadResult
@@ -128,7 +130,9 @@ public sealed class GeminiInputReader : IDisposable
 
             attachmentIndex++;
             string ext = GeminiSilkDecoder.InferExtension(contentType ?? media.MediaType, fileName: null, raw);
-            string inboxName = string.Create(CultureInfo.InvariantCulture, $"image_{attachmentIndex}{ext}");
+            string inboxName = MakeUniqueFileName(
+                string.Create(CultureInfo.InvariantCulture, $"image_{attachmentIndex}{ext}"),
+                usedInboxNames);
             downloadedImages.Add(media);
             rawAttachments.Add(
                 new GeminiIncomingAttachment
@@ -142,13 +146,15 @@ public sealed class GeminiInputReader : IDisposable
 
         foreach (AudioSegment segment in audioSegments)
         {
-            string url = await ResolveMediaUrlAsync(e, segment.Url, segment.ResourceId, cancellationToken);
-            (byte[]? raw, string? contentType, string? error) = await DownloadRawAsync(
+            string url = await GeminiHttpHelpers.ResolveTempUrlAsync(e.Api, segment.Url, segment.ResourceId, cancellationToken);
+            (byte[]? raw, string? contentType, string? error) = await GeminiHttpHelpers.DownloadBoundedAsync(
+                _http,
                 url,
                 MAX_DOWNLOAD_BYTES,
                 ReplyTexts.MEDIA_TOO_LARGE,
                 ReplyTexts.MEDIA_DOWNLOAD_FAILED,
-                cancellationToken);
+                cancellationToken,
+                _logger);
             if (raw is null)
             {
                 return new GeminiInputReadResult
@@ -170,7 +176,9 @@ public sealed class GeminiInputReader : IDisposable
                 };
             }
 
-            string inboxName = normalized.DisplayName ?? string.Create(CultureInfo.InvariantCulture, $"voice_{attachmentIndex}.wav");
+            string inboxName = MakeUniqueFileName(
+                normalized.DisplayName ?? string.Create(CultureInfo.InvariantCulture, $"voice_{attachmentIndex}.wav"),
+                usedInboxNames);
             downloadedNativeMedia.Add(normalized);
             rawAttachments.Add(
                 new GeminiIncomingAttachment
@@ -184,13 +192,15 @@ public sealed class GeminiInputReader : IDisposable
 
         foreach (VideoSegment segment in videoSegments)
         {
-            string url = await ResolveMediaUrlAsync(e, segment.Url, segment.ResourceId, cancellationToken);
-            (byte[]? raw, string? contentType, string? error) = await DownloadRawAsync(
+            string url = await GeminiHttpHelpers.ResolveTempUrlAsync(e.Api, segment.Url, segment.ResourceId, cancellationToken);
+            (byte[]? raw, string? contentType, string? error) = await GeminiHttpHelpers.DownloadBoundedAsync(
+                _http,
                 url,
                 MAX_DOWNLOAD_BYTES,
                 ReplyTexts.MEDIA_TOO_LARGE,
                 ReplyTexts.MEDIA_DOWNLOAD_FAILED,
-                cancellationToken);
+                cancellationToken,
+                _logger);
             if (raw is null)
             {
                 return new GeminiInputReadResult
@@ -202,7 +212,9 @@ public sealed class GeminiInputReader : IDisposable
 
             attachmentIndex++;
             string ext = GeminiSilkDecoder.InferExtension(contentType ?? "video/mp4", fileName: null, raw);
-            string inboxName = string.Create(CultureInfo.InvariantCulture, $"video_{attachmentIndex}{ext}");
+            string inboxName = MakeUniqueFileName(
+                string.Create(CultureInfo.InvariantCulture, $"video_{attachmentIndex}{ext}"),
+                usedInboxNames);
             GeminiMediaPart? normalized = GeminiSilkDecoder.TryNormalizeNativeMedia(raw, contentType ?? "video/mp4", inboxName);
             if (normalized is not null)
                 downloadedNativeMedia.Add(normalized);
@@ -229,12 +241,14 @@ public sealed class GeminiInputReader : IDisposable
             }
 
             string url = await ResolveFileDownloadUrlAsync(e, segment, cancellationToken);
-            (byte[]? raw, string? contentType, string? error) = await DownloadRawAsync(
+            (byte[]? raw, string? contentType, string? error) = await GeminiHttpHelpers.DownloadBoundedAsync(
+                _http,
                 url,
                 MAX_DOWNLOAD_BYTES,
                 ReplyTexts.MEDIA_TOO_LARGE,
                 ReplyTexts.MEDIA_DOWNLOAD_FAILED,
-                cancellationToken);
+                cancellationToken,
+                _logger);
             if (raw is null)
             {
                 return new GeminiInputReadResult
@@ -245,7 +259,9 @@ public sealed class GeminiInputReader : IDisposable
             }
 
             attachmentIndex++;
-            string safeName = SanitizeAttachmentName(segment.FileName, attachmentIndex, contentType, raw);
+            string safeName = MakeUniqueFileName(
+                SanitizeAttachmentName(segment.FileName, attachmentIndex, contentType, raw),
+                usedInboxNames);
             GeminiMediaPart? native = GeminiSilkDecoder.TryNormalizeNativeMedia(raw, contentType, safeName);
             if (native is not null)
             {
@@ -332,34 +348,6 @@ public sealed class GeminiInputReader : IDisposable
         };
     }
 
-    private static async Task<string> ResolveImageUrlAsync(MessageReceivedEvent e, ImageSegment image, CancellationToken ct)
-    {
-        if (!string.IsNullOrWhiteSpace(image.Url))
-            return image.Url;
-        if (!string.IsNullOrWhiteSpace(image.ResourceId))
-        {
-            ApiResult<string> res = await e.Api.GetResourceTempUrlAsync(image.ResourceId, ct);
-            if (res is { IsSuccess: true, Data: { Length: > 0 } url })
-                return url;
-        }
-
-        return string.Empty;
-    }
-
-    private static async Task<string> ResolveMediaUrlAsync(MessageReceivedEvent e, string url, string resourceId, CancellationToken ct)
-    {
-        if (!string.IsNullOrWhiteSpace(url))
-            return url;
-        if (!string.IsNullOrWhiteSpace(resourceId))
-        {
-            ApiResult<string> res = await e.Api.GetResourceTempUrlAsync(resourceId, ct);
-            if (res is { IsSuccess: true, Data: { Length: > 0 } resolved })
-                return resolved;
-        }
-
-        return string.Empty;
-    }
-
     private static async Task<string> ResolveFileDownloadUrlAsync(MessageReceivedEvent e, FileSegment file, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(file.FileId))
@@ -373,17 +361,29 @@ public sealed class GeminiInputReader : IDisposable
 
     private static string SanitizeAttachmentName(string rawName, int index, string? contentType, ReadOnlySpan<byte> bytes)
     {
-        string name = Path.GetFileName(rawName ?? string.Empty).Trim();
-        if (name.Length > 0)
+        string ext = GeminiSilkDecoder.InferExtension(contentType, rawName, bytes);
+        string fallback = string.Create(CultureInfo.InvariantCulture, $"file_{index}{ext}");
+        return GeminiHttpHelpers.SanitizeFileName(rawName, fallback);
+    }
+
+    // 防止同轮正文与引用消息携带同名文件时在沙箱 /inbox/ 互相覆盖。
+    private static string MakeUniqueFileName(string desiredName, HashSet<string> usedNames)
+    {
+        if (usedNames.Add(desiredName))
+            return desiredName;
+
+        string stem = Path.GetFileNameWithoutExtension(desiredName);
+        string ext = Path.GetExtension(desiredName);
+        for (int suffix = 2; suffix < 1000; suffix++)
         {
-            char[] invalid = Path.GetInvalidFileNameChars();
-            string cleaned = new([.. name.Select(c => invalid.Contains(c) || c is '/' or '\\' ? '_' : c)]);
-            if (cleaned.Length > 0 && cleaned != "." && cleaned != "..")
-                return cleaned.Length > 96 ? cleaned[^96..] : cleaned;
+            string candidate = string.Create(CultureInfo.InvariantCulture, $"{stem}_{suffix}{ext}");
+            if (usedNames.Add(candidate))
+                return candidate;
         }
 
-        string ext = GeminiSilkDecoder.InferExtension(contentType, rawName, bytes);
-        return string.Create(CultureInfo.InvariantCulture, $"file_{index}{ext}");
+        string unique = string.Create(CultureInfo.InvariantCulture, $"{stem}_{Guid.NewGuid():N}{ext}");
+        usedNames.Add(unique);
+        return unique;
     }
 
     private static string BuildQuoteHeader(long messageId, long senderId, string? senderName)
@@ -407,56 +407,6 @@ public sealed class GeminiInputReader : IDisposable
         if (quotedBlock.Length == 0) return userPrompt;
         if (userPrompt.Length == 0) return quotedBlock;
         return $"{quotedBlock}\n\n{userPrompt}";
-    }
-
-    private async Task<(byte[]? Bytes, string? ContentType, string? Error)> DownloadRawAsync(
-        string            url,
-        long              maxBytes,
-        string            tooLargeError,
-        string            downloadFailedError,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            _logger.LogWarning("Gemini 输入附件缺少下载地址");
-            return (null, null, downloadFailedError);
-        }
-
-        try
-        {
-            using HttpResponseMessage response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                _logger.LogWarning("下载 Gemini 输入附件失败：HTTP {StatusCode}", (int)response.StatusCode);
-                return (null, null, downloadFailedError);
-            }
-
-            if (response.Content.Headers.ContentLength > maxBytes)
-                return (null, null, tooLargeError);
-
-            await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using MemoryStream buffer = new();
-            byte[] chunk = new byte[BUFFER_BYTES];
-            int read;
-            while ((read = await stream.ReadAsync(chunk, cancellationToken)) > 0)
-            {
-                if (buffer.Length + read > maxBytes)
-                    return (null, null, tooLargeError);
-
-                buffer.Write(chunk, 0, read);
-            }
-
-            if (buffer.Length == 0)
-                return (null, null, downloadFailedError);
-
-            return (buffer.ToArray(), response.Content.Headers.ContentType?.MediaType, null);
-        }
-        // 读响应体时连接中断抛出的 HttpIOException 继承 IOException。
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or IOException && !cancellationToken.IsCancellationRequested)
-        {
-            _logger.LogWarning("下载 Gemini 输入附件异常：{Message}", exception.Message);
-            return (null, null, downloadFailedError);
-        }
     }
 
     private sealed class QuotedMessageInfo

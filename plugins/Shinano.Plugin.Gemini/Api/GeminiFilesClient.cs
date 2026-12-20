@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,13 +21,12 @@ public sealed class GeminiFilesClient : IDisposable
     /// <summary>Files API 允许单文件上传的安全上限（100 MiB）。</summary>
     public const long MAX_UPLOAD_BYTES = 100L * 1024 * 1024;
 
-    private const string API_KEY_HEADER                     = "x-goog-api-key";
-    private const string UPLOAD_URL_HEADER                  = "X-Goog-Upload-URL";
-    private const int    UPLOAD_TIMEOUT_SEC                 = 90;
-    private const int    POLL_ACTIVE_MAX_WAIT_SEC           = 60;
-    private const int    DELETE_TIMEOUT_SEC                 = 15;
-    private const int    POOLED_CONNECTION_LIFETIME_MIN     = 10;
-    private const int    POOLED_CONNECTION_IDLE_TIMEOUT_SEC = 90;
+    private const string API_KEY_HEADER          = "x-goog-api-key";
+    private const string UPLOAD_URL_HEADER       = "X-Goog-Upload-URL";
+    private const string PHASE_FILES             = "files";
+    private const int    UPLOAD_TIMEOUT_SEC      = 90;
+    private const int    POLL_ACTIVE_MAX_WAIT_SEC = 60;
+    private const int    DELETE_TIMEOUT_SEC      = 15;
 
     private readonly ILogger<GeminiFilesClient>                                   _logger;
     private readonly TimeProvider                                                 _time;
@@ -89,11 +87,10 @@ public sealed class GeminiFilesClient : IDisposable
         {
             return new GeminiMediaPart
             {
-                Kind           = media.Kind,
-                MediaType      = media.MediaType,
-                FileUri        = cached.Uri,
-                RemoteFileName = cached.Name,
-                DisplayName    = media.DisplayName
+                Kind        = media.Kind,
+                MediaType   = media.MediaType,
+                FileUri     = cached.Uri,
+                DisplayName = media.DisplayName
             };
         }
 
@@ -110,11 +107,10 @@ public sealed class GeminiFilesClient : IDisposable
             bucket.Record(cacheKey, uploaded, baseUrl, proxyUrl, apiKey);
             return new GeminiMediaPart
             {
-                Kind           = media.Kind,
-                MediaType      = media.MediaType,
-                FileUri        = uploaded.Uri,
-                RemoteFileName = uploaded.Name,
-                DisplayName    = media.DisplayName
+                Kind        = media.Kind,
+                MediaType   = media.MediaType,
+                FileUri     = uploaded.Uri,
+                DisplayName = media.DisplayName
             };
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -136,35 +132,6 @@ public sealed class GeminiFilesClient : IDisposable
                 exception.Message);
             return null;
         }
-    }
-
-    /// <summary>批量上传媒体列表并保留原始顺序，自动跳过上传失败且超出内联上限的条目。</summary>
-    public async Task<IReadOnlyList<GeminiMediaPart>> UploadBatchOrFallbackAsync(
-        GeminiSessionKey               sessionKey,
-        string                         baseUrl,
-        string                         proxyUrl,
-        string                         apiKey,
-        IReadOnlyList<GeminiMediaPart> items,
-        CancellationToken              cancellationToken)
-    {
-        if (items.Count == 0)
-            return [];
-
-        List<GeminiMediaPart> result = new(items.Count);
-        foreach (GeminiMediaPart item in items)
-        {
-            GeminiMediaPart? prepared = await UploadOrFallbackAsync(
-                sessionKey,
-                baseUrl,
-                proxyUrl,
-                apiKey,
-                item,
-                cancellationToken);
-            if (prepared is not null)
-                result.Add(prepared);
-        }
-
-        return result;
     }
 
     /// <summary>安排在后台 best-effort 删除指定会话上传到 Gemini Files API 的全部远端文件。</summary>
@@ -388,7 +355,7 @@ public sealed class GeminiFilesClient : IDisposable
             {
                 HttpMessageHandler handler = factory is not null
                     ? factory(proxy)
-                    : CreateHandler(proxy);
+                    : GeminiHttpHelpers.CreateProxyHandler(proxy, PHASE_FILES);
                 return new HttpClient(handler, disposeHandler: true)
                 {
                     Timeout = Timeout.InfiniteTimeSpan
@@ -397,24 +364,8 @@ public sealed class GeminiFilesClient : IDisposable
             _handlerFactory);
     }
 
-    private static SocketsHttpHandler CreateHandler(string proxyUrl)
-    {
-        SocketsHttpHandler handler = new()
-        {
-            PooledConnectionLifetime    = TimeSpan.FromMinutes(POOLED_CONNECTION_LIFETIME_MIN),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(POOLED_CONNECTION_IDLE_TIMEOUT_SEC),
-            AutomaticDecompression      = DecompressionMethods.GZip | DecompressionMethods.Deflate
-        };
-        if (proxyUrl.Length > 0 && Uri.TryCreate(proxyUrl, UriKind.Absolute, out Uri? proxyUri))
-        {
-            handler.UseProxy = true;
-            handler.Proxy = new WebProxy(proxyUri);
-        }
-
-        return handler;
-    }
-
-    private static string NormalizeBaseUrl(string baseUrl) => baseUrl.Trim().TrimEnd('/');
+    private static string NormalizeBaseUrl(string baseUrl) =>
+        GeminiHttpHelpers.NormalizeGeminiBaseUrl(baseUrl, PHASE_FILES);
 
     private static bool TryGetHeader(HttpResponseHeaders headers, string name, out string value)
     {

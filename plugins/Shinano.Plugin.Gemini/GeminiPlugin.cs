@@ -141,7 +141,24 @@ public sealed class GeminiPlugin : IShinanoPlugin
 
         context.AgentTools.RegisterConsumer(
             () => _toolSettings!.ToolCallEnabled,
-            tool => _toolSettings!.IsToolEnabled(tool.Definition.Name, tool.Definition.IsReadOnly));
+            tool =>
+            {
+                GeminiSandboxSettingsRecord sandbox = _sandboxSettings!.Current;
+                GeminiSpeechSettingsRecord speech = _speechSettings!.Current;
+                bool speechEnabled = speech.Enabled && !string.IsNullOrWhiteSpace(speech.BaseUrl);
+                bool cloneEnabled = speechEnabled && speech.AllowVoiceClone;
+                return GeminiMessageHandler.IsCardManagedToolAvailable(
+                           tool.Definition.Name,
+                           sandbox.Enabled,
+                           speechEnabled,
+                           cloneEnabled)
+                       && _toolSettings!.IsToolEnabled(tool.Definition.Name, tool.Definition.IsReadOnly);
+            });
+        context.OnEnabledChanged(enabled =>
+        {
+            if (!enabled)
+                _ = Task.Run(() => _sandboxManager!.DestroyAllSessions());
+        });
         context.Events.Subscribe<MessageReceivedEvent>(_handler!.HandleAsync);
         context.Scheduler.Register(SESSION_PURGE_JOB, SessionPurgeInterval, PurgeSessionsAsync, runImmediately: false);
         context.Scheduler.Register(ARTIFACT_CLEANUP_JOB, ArtifactCleanupInterval, CleanupArtifactsAsync, runImmediately: false);

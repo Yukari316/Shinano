@@ -868,9 +868,10 @@ public sealed class GeminiTurnHistoryTracker
         string                             turnId,
         ChatArchiveCursor?                 oldestCursor,
         IEnumerable<long>                  initialSeenMessageIds,
-        IReadOnlyDictionary<long, string>  memberNames)
+        IReadOnlyDictionary<long, string>  memberNames,
+        IReadOnlyList<PluginChatMessage>?  initialHistoryMessages = null)
     {
-        TurnHistoryState state = new(oldestCursor, initialSeenMessageIds, memberNames);
+        TurnHistoryState state = new(oldestCursor, initialSeenMessageIds, memberNames, initialHistoryMessages);
         _turns[turnId] = state;
         return new Scope(this, turnId);
     }
@@ -896,19 +897,23 @@ public sealed class GeminiTurnHistoryTracker
 
 internal sealed class TurnHistoryState
 {
-    private readonly Lock          _sync = new();
-    private readonly HashSet<long> _seenMessageIds;
-    private          int           _toolFetchedCount;
-    private          ChatArchiveCursor? _oldestCursor;
+    private readonly Lock                       _sync = new();
+    private readonly HashSet<long>              _seenMessageIds;
+    private readonly Dictionary<long, string?>  _authorizedMedia = [];
+    private          int                        _toolFetchedCount;
+    private          ChatArchiveCursor?         _oldestCursor;
 
     public TurnHistoryState(
         ChatArchiveCursor?                oldestCursor,
         IEnumerable<long>                 initialSeenMessageIds,
-        IReadOnlyDictionary<long, string> memberNames)
+        IReadOnlyDictionary<long, string> memberNames,
+        IReadOnlyList<PluginChatMessage>? initialHistoryMessages = null)
     {
         _oldestCursor   = oldestCursor;
         _seenMessageIds = [.. initialSeenMessageIds];
         MemberNames     = memberNames;
+        if (initialHistoryMessages is { Count: > 0 })
+            IndexAuthorizedMediaLocked(initialHistoryMessages);
     }
 
     public IReadOnlyDictionary<long, string> MemberNames { get; }
@@ -937,6 +942,14 @@ internal sealed class TurnHistoryState
         }
     }
 
+    public bool TryGetAuthorizedMedia(long mediaId, out string? fileName)
+    {
+        lock (_sync)
+        {
+            return _authorizedMedia.TryGetValue(mediaId, out fileName);
+        }
+    }
+
     public void RecordFetched(IReadOnlyList<PluginChatMessage> messages, ChatArchiveCursor? oldestCursor)
     {
         lock (_sync)
@@ -944,6 +957,7 @@ internal sealed class TurnHistoryState
             _toolFetchedCount += messages.Count;
             foreach (PluginChatMessage message in messages)
                 _seenMessageIds.Add(message.MessageId);
+            IndexAuthorizedMediaLocked(messages);
 
             if (oldestCursor is { } candidate
                 && (_oldestCursor is null
@@ -951,6 +965,55 @@ internal sealed class TurnHistoryState
                     || (candidate.SentAt == _oldestCursor.Value.SentAt && candidate.RowId < _oldestCursor.Value.RowId)))
             {
                 _oldestCursor = candidate;
+            }
+        }
+    }
+
+    private void IndexAuthorizedMediaLocked(IReadOnlyList<PluginChatMessage> messages)
+    {
+        foreach (PluginChatMessage message in messages)
+        {
+            if (string.IsNullOrWhiteSpace(message.SegmentsJson)) continue;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(message.SegmentsJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                    CollectMediaIdsLocked(doc.RootElement);
+            }
+            catch (JsonException)
+            {
+                // 忽略损坏 JSON。
+            }
+        }
+    }
+
+    private void CollectMediaIdsLocked(JsonElement array)
+    {
+        foreach (JsonElement item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (item.TryGetProperty("m", out JsonElement mEl)
+                && mEl.ValueKind == JsonValueKind.Number
+                && mEl.TryGetInt64(out long mid)
+                && mid > 0)
+            {
+                string? name = item.TryGetProperty("n", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                    ? nEl.GetString()
+                    : null;
+                _authorizedMedia[mid] = name;
+            }
+
+            // 递归扫描引用消息（reply.s）与合并转发（fwd.msgs[].s）中出现的合法归档媒体 ID。
+            if (item.TryGetProperty("s", out JsonElement replySegs) && replySegs.ValueKind == JsonValueKind.Array)
+                CollectMediaIdsLocked(replySegs);
+
+            if (item.TryGetProperty("msgs", out JsonElement msgs) && msgs.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement fwdMsg in msgs.EnumerateArray())
+                {
+                    if (fwdMsg.TryGetProperty("s", out JsonElement inner) && inner.ValueKind == JsonValueKind.Array)
+                        CollectMediaIdsLocked(inner);
+                }
             }
         }
     }

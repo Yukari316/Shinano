@@ -16,9 +16,27 @@ public static class GeminiSilkDecoder
     /// <summary>解码 SILK v3 输出 WAV 的默认采样率（Hz）。</summary>
     public const int DEFAULT_SAMPLE_RATE = 24000;
 
-    private const int WAV_HEADER_BYTES = 44;
-    private const int PCM_BITS_PER_SAMPLE = 16;
-    private const int PCM_CHANNELS = 1;
+    /// <summary>允许在内存中解码的 SILK v3 输入最大字节数（4 MiB）。</summary>
+    public const int MAX_SILK_INPUT_BYTES = 4 * 1024 * 1024;
+
+    /// <summary>允许解码的最大 SILK 帧数（每帧 20 ms，15,000 帧 ≈ 5 分钟 ≈ 14.4 MiB 24 kHz WAV，防止超高倍率解压炸弹 OOM）。</summary>
+    public const int MAX_SILK_FRAMES = 15_000;
+
+    private const int MAX_DECODED_PCM_BYTES = 16 * 1024 * 1024;
+    private const int WAV_HEADER_BYTES      = 44;
+    private const int PCM_BITS_PER_SAMPLE   = 16;
+    private const int PCM_CHANNELS          = 1;
+
+    private static readonly HashSet<string> KnownTextExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".csv", ".tsv", ".log", ".json", ".xml", ".md", ".yaml", ".yml",
+        ".ini", ".cfg", ".conf", ".html", ".htm", ".css", ".js", ".ts", ".py", ".cs", ".sql"
+    };
+
+    private static readonly HashSet<string> KnownAudioExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".wav", ".mp3", ".ogg", ".opus", ".flac", ".aac", ".m4a", ".aiff"
+    };
 
     private static ReadOnlySpan<byte> StandardSilkMagic => "#!SILK_V3"u8;
 
@@ -36,10 +54,13 @@ public static class GeminiSilkDecoder
         return false;
     }
 
-    /// <summary>将 SILK v3 字节流解码为标准 RIFF WAV（s16le 单声道）；失败时返回 null。</summary>
+    /// <summary>将 SILK v3 字节流解码为标准 RIFF WAV（s16le 单声道）；超出体积/帧数安全上限或损坏时返回 null。</summary>
     public static byte[]? TryDecodeSilkToWav(ReadOnlySpan<byte> silkBytes, int sampleRate = DEFAULT_SAMPLE_RATE)
     {
-        if (!IsSilkAudio(silkBytes))
+        if (!IsSilkAudio(silkBytes) || silkBytes.Length > MAX_SILK_INPUT_BYTES)
+            return null;
+
+        if (!IsWithinSilkFrameLimit(silkBytes, MAX_SILK_FRAMES))
             return null;
 
         try
@@ -50,7 +71,7 @@ public static class GeminiSilkDecoder
                     SampleRate = sampleRate
                 });
             byte[] pcm = decoder.Decode(silkBytes);
-            if (pcm.Length == 0)
+            if (pcm.Length == 0 || pcm.Length > MAX_DECODED_PCM_BYTES)
                 return null;
 
             return WrapPcmAsWav(pcm, sampleRate, PCM_CHANNELS, PCM_BITS_PER_SAMPLE);
@@ -63,6 +84,31 @@ public static class GeminiSilkDecoder
         {
             return null;
         }
+    }
+
+    // 解码前线性扫描 2 字节小端帧长头统计总帧数：1 字节伪造静音/短帧可产生 300+ 倍 PCM 膨胀，必须在分配前截断。
+    private static bool IsWithinSilkFrameLimit(ReadOnlySpan<byte> silkBytes, int maxFrames)
+    {
+        int offset = silkBytes[0] == 0x02 ? StandardSilkMagic.Length + 1 : StandardSilkMagic.Length;
+        int frames = 0;
+
+        while (offset + 2 <= silkBytes.Length)
+        {
+            ushort rawLen = BinaryPrimitives.ReadUInt16LittleEndian(silkBytes.Slice(offset, 2));
+            offset += 2;
+            if (rawLen == 0xFFFF)
+                break;
+
+            if (rawLen > silkBytes.Length - offset)
+                return false;
+
+            offset += rawLen;
+            frames++;
+            if (frames > maxFrames)
+                return false;
+        }
+
+        return frames > 0;
     }
 
     /// <summary>将原始小端 PCM 字节封装为标准 44 字节 RIFF/WAVE 音频。</summary>
@@ -174,7 +220,24 @@ public static class GeminiSilkDecoder
             }
         }
 
-        // 4. 视频
+        // 4. 明确声明或扩展名为音频的文件（如 .m4a）优先于通用视频 ftyp 识别，避免 M4A 被抢判为 video/mp4。
+        string ext = string.IsNullOrWhiteSpace(fileName) ? string.Empty : Path.GetExtension(fileName).ToLowerInvariant();
+        if ((normalizedDecl is not null && normalizedDecl.StartsWith("audio/", StringComparison.Ordinal))
+            || KnownAudioExtensions.Contains(ext))
+        {
+            if (DetectAudioMime(content, normalizedDecl, fileName) is { } explicitAudioMime)
+            {
+                return new GeminiMediaPart
+                {
+                    Kind        = GeminiMediaKind.Audio,
+                    MediaType   = explicitAudioMime,
+                    Data        = content,
+                    DisplayName = fileName
+                };
+            }
+        }
+
+        // 5. 视频
         if (DetectVideoMime(content, normalizedDecl, fileName) is { } videoMime)
         {
             return new GeminiMediaPart
@@ -186,7 +249,7 @@ public static class GeminiSilkDecoder
             };
         }
 
-        // 5. 其他常规音频
+        // 6. 其他常规音频
         if (DetectAudioMime(content, normalizedDecl, fileName) is { } audioMime)
         {
             return new GeminiMediaPart
@@ -278,7 +341,15 @@ public static class GeminiSilkDecoder
             return "audio/flac";
         if (content.Length >= 3 && content[..3].SequenceEqual("ID3"u8))
             return "audio/mp3";
-        if (content.Length >= 2 && content[0] == 0xFF && (content[1] & 0xE0) == 0xE0)
+        if (content.Length >= 12
+            && content.Slice(4, 4).SequenceEqual("ftyp"u8)
+            && IsM4aBrand(content.Slice(8, 4)))
+        {
+            return "audio/mp4";
+        }
+
+        string ext = string.IsNullOrWhiteSpace(fileName) ? string.Empty : Path.GetExtension(fileName).ToLowerInvariant();
+        if (!KnownTextExtensions.Contains(ext) && LooksLikeRawMp3Frame(content))
             return "audio/mp3";
 
         string? mime = NormalizeMime(declared);
@@ -291,7 +362,6 @@ public static class GeminiSilkDecoder
         if (mime is "audio/aiff" or "audio/x-aiff") return "audio/aiff";
         if (mime is "audio/webm") return "audio/webm";
 
-        string ext = string.IsNullOrWhiteSpace(fileName) ? string.Empty : Path.GetExtension(fileName).ToLowerInvariant();
         return ext switch
         {
             ".wav"  => "audio/wav",
@@ -305,6 +375,43 @@ public static class GeminiSilkDecoder
             _       => null
         };
     }
+
+    // 校验 4 字节 MPEG Audio Layer III 帧头，避免 UTF-16 LE BOM（0xFF 0xFE，Layer I 位型）与普通二进制误判为 MP3。
+    private static bool LooksLikeRawMp3Frame(ReadOnlySpan<byte> content)
+    {
+        if (content.Length < 4 || content[0] != 0xFF || (content[1] & 0xE0) != 0xE0)
+            return false;
+        if (content[1] == 0xFE)
+            return false;
+
+        int version = (content[1] >> 3) & 0x03;
+        int layer = (content[1] >> 1) & 0x03;
+        int bitrateIndex = (content[2] >> 4) & 0x0F;
+        int sampleRateIndex = (content[2] >> 2) & 0x03;
+        return version != 1 && layer == 1 && bitrateIndex is > 0 and < 15 && sampleRateIndex != 3;
+    }
+
+    private static bool IsM4aBrand(ReadOnlySpan<byte> brand) =>
+        brand.SequenceEqual("M4A "u8) || brand.SequenceEqual("M4B "u8);
+
+    private static bool IsVideoFtypBrand(ReadOnlySpan<byte> brand) =>
+        brand.SequenceEqual("isom"u8)
+        || brand.SequenceEqual("iso2"u8)
+        || brand.SequenceEqual("iso3"u8)
+        || brand.SequenceEqual("iso4"u8)
+        || brand.SequenceEqual("iso5"u8)
+        || brand.SequenceEqual("iso6"u8)
+        || brand.SequenceEqual("mp41"u8)
+        || brand.SequenceEqual("mp42"u8)
+        || brand.SequenceEqual("avc1"u8)
+        || brand.SequenceEqual("M4V "u8)
+        || brand.SequenceEqual("qt  "u8)
+        || brand.SequenceEqual("3gp4"u8)
+        || brand.SequenceEqual("3gp5"u8)
+        || brand.SequenceEqual("3gp6"u8)
+        || brand.SequenceEqual("3g2a"u8)
+        || brand.SequenceEqual("f4v "u8)
+        || brand.SequenceEqual("dash"u8);
 
     private static string? DetectVideoMime(ReadOnlySpan<byte> content, string? declared, string? fileName)
     {
@@ -331,9 +438,10 @@ public static class GeminiSilkDecoder
         if (ext is ".wmv") return "video/wmv";
         if (ext is ".3gp") return "video/3gpp";
 
-        // ISO Base Media File Format (`ftyp`)，排除音频专用的 M4A（由上文处理或仅在非 audio 声明时视为 MP4）。
+        // 仅对明确的视频 major brand 识别为 MP4，排除 M4A 音频与 HEIC/AVIF 图像容器。
         if (content.Length >= 12
             && content.Slice(4, 4).SequenceEqual("ftyp"u8)
+            && IsVideoFtypBrand(content.Slice(8, 4))
             && (mime is null || !mime.StartsWith("audio/", StringComparison.Ordinal)))
         {
             return "video/mp4";

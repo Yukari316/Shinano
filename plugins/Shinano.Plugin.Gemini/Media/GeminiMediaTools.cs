@@ -37,17 +37,20 @@ public sealed class GeminiMediaTools : IDisposable
     /// <summary>按 file_id 拉取当前 QQ 群文件的工具名。</summary>
     public const string TOOL_FETCH_GROUP_FILE = "gemini_fetch_group_file";
 
-    private const int OWNERSHIP_SCAN_LIMIT = 200;
-    private const int DEFAULT_FILE_LIMIT   = 20;
-    private const int MAX_FILE_LIMIT       = 50;
-    private const int BUFFER_BYTES         = 81920;
+    private const int OWNERSHIP_SCAN_PAGE_SIZE = 200;
+    private const int OWNERSHIP_MAX_SCAN_PAGES = 5;
+    private const int DEFAULT_FILE_LIMIT       = 20;
+    private const int MAX_FILE_LIMIT           = 50;
+    private const int BUFFER_BYTES             = 81920;
 
-    private readonly IPluginChatArchive           _archive;
-    private readonly IBotAccessor                 _bot;
-    private readonly NanocellSessionManager       _sandbox;
-    private readonly GeminiOutboundSettingsStore? _outboundSettings;
-    private readonly ILogger<GeminiMediaTools>    _logger;
-    private readonly HttpClient                   _http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private readonly IPluginChatArchive            _archive;
+    private readonly IBotAccessor                  _bot;
+    private readonly NanocellSessionManager        _sandbox;
+    private readonly GeminiOutboundSettingsStore?  _outboundSettings;
+    private readonly GeminiTurnHistoryTracker?     _turnTracker;
+    private readonly IPluginConfig<GeminiConfig>?  _config;
+    private readonly ILogger<GeminiMediaTools>     _logger;
+    private readonly HttpClient                    _http = GeminiHttpHelpers.CreatePooledHttpClient(TimeSpan.FromSeconds(60));
 
     /// <summary>创建多媒体拉取工具集。</summary>
     public GeminiMediaTools(
@@ -55,8 +58,10 @@ public sealed class GeminiMediaTools : IDisposable
         IBotAccessor                 bot,
         NanocellSessionManager       sandbox,
         GeminiOutboundSettingsStore  outboundSettings,
+        GeminiTurnHistoryTracker     turnTracker,
+        IPluginConfig<GeminiConfig>  config,
         ILogger<GeminiMediaTools>    logger)
-        : this(context.ChatArchive, bot, sandbox, outboundSettings, logger)
+        : this(context.ChatArchive, bot, sandbox, outboundSettings, logger, turnTracker, config)
     {
     }
 
@@ -66,12 +71,16 @@ public sealed class GeminiMediaTools : IDisposable
         IBotAccessor                 bot,
         NanocellSessionManager       sandbox,
         GeminiOutboundSettingsStore? outboundSettings,
-        ILogger<GeminiMediaTools>    logger)
+        ILogger<GeminiMediaTools>    logger,
+        GeminiTurnHistoryTracker?    turnTracker = null,
+        IPluginConfig<GeminiConfig>? config      = null)
     {
         _archive          = archive;
         _bot              = bot;
         _sandbox          = sandbox;
         _outboundSettings = outboundSettings;
+        _turnTracker      = turnTracker;
+        _config           = config;
         _logger           = logger;
     }
 
@@ -121,15 +130,15 @@ public sealed class GeminiMediaTools : IDisposable
         JsonElement                arguments,
         CancellationToken          cancellationToken)
     {
-        long? mediaId = TryReadInt64(arguments, "media_id");
-        long? messageId = TryReadInt64(arguments, "message_id");
+        long? mediaId = AgentToolArgReader.TryReadInt64(arguments, "media_id", allowString: true);
+        long? messageId = AgentToolArgReader.TryReadInt64(arguments, "message_id", allowString: true);
         if (mediaId is null or <= 0 && messageId is null or <= 0)
             return AgentToolResult.Failure("必须提供正整数 media_id 或 message_id 至少一个参数");
 
         string target = ParseTarget(arguments, defaultTarget: "model");
-        string saveAs = ReadString(arguments, "save_as");
+        string saveAs = AgentToolArgReader.ReadString(arguments, "save_as");
 
-        // 1. 若提供了 media_id，先校验归属当前群/好友后再打开归档媒体流。
+        // 1. 若提供了 media_id，先校验归属当前群/好友（且排除他人 @Bot 个人触发消息）后再打开归档媒体流。
         if (mediaId is { } requestedMediaId && requestedMediaId > 0)
         {
             (bool owned, string? archivedFileName) = await VerifyMediaOwnershipAsync(context, requestedMediaId, messageId, cancellationToken);
@@ -146,8 +155,14 @@ public sealed class GeminiMediaTools : IDisposable
             : await _archive.GetPrivateMessagesAroundAsync(context.SenderId, targetMessageId, 0, 0, excludeBotMessages: false, cancellationToken);
 
         PluginChatMessage? archived = around.FirstOrDefault(m => m.MessageId == targetMessageId);
-        if (archived is not null && TryExtractFirstArchivedMedia(archived.SegmentsJson) is { } extracted)
-            return await LoadArchivedMediaAsync(context, extracted.MediaId, extracted.FileName, target, saveAs, cancellationToken);
+        if (archived is not null)
+        {
+            if (IsOtherUsersPersonalTrigger(context, archived))
+                return AgentToolResult.Failure($"消息 msg:{targetMessageId} 属于群内其他成员的个人对话，拒绝跨会话访问。");
+
+            if (TryExtractFirstArchivedMedia(archived.SegmentsJson) is { } extracted)
+                return await LoadArchivedMediaAsync(context, extracted.MediaId, extracted.FileName, target, saveAs, cancellationToken);
+        }
 
         return await FetchFromProtocolMessageAsync(context, targetMessageId, target, saveAs, cancellationToken);
     }
@@ -164,11 +179,11 @@ public sealed class GeminiMediaTools : IDisposable
         if (api is null)
             return AgentToolResult.Failure("Bot API 当前不可用");
 
-        string folderId = ReadString(arguments, "folder_id");
+        string folderId = AgentToolArgReader.ReadString(arguments, "folder_id");
         if (folderId.Length == 0) folderId = "/";
-        string query = ReadString(arguments, "query");
-        int offset = Math.Max(0, TryReadInt(arguments, "offset") ?? 0);
-        int limit = Math.Clamp(TryReadInt(arguments, "limit") ?? DEFAULT_FILE_LIMIT, 1, MAX_FILE_LIMIT);
+        string query = AgentToolArgReader.ReadString(arguments, "query");
+        int offset = Math.Max(0, AgentToolArgReader.TryReadInt(arguments, "offset") ?? 0);
+        int limit = Math.Clamp(AgentToolArgReader.TryReadInt(arguments, "limit") ?? DEFAULT_FILE_LIMIT, 1, MAX_FILE_LIMIT);
 
         ApiResult<GroupFilesResult> result = await api.GetGroupFilesAsync((GroupId)context.GroupId, folderId, cancellationToken);
         if (!result.IsSuccess || result.Data is null)
@@ -221,7 +236,7 @@ public sealed class GeminiMediaTools : IDisposable
         if (context.SessionKind != AgentSessionKind.Group || context.GroupId <= 0)
             return AgentToolResult.Failure("仅在群聊会话中可下载群文件");
 
-        string fileId = ReadString(arguments, "file_id");
+        string fileId = AgentToolArgReader.ReadString(arguments, "file_id");
         if (fileId.Length == 0)
             return AgentToolResult.Failure("缺少必填参数 file_id");
 
@@ -229,9 +244,9 @@ public sealed class GeminiMediaTools : IDisposable
         if (api is null)
             return AgentToolResult.Failure("Bot API 当前不可用");
 
-        string fileName = ReadString(arguments, "file_name");
+        string fileName = AgentToolArgReader.ReadString(arguments, "file_name");
         string target = ParseTarget(arguments, defaultTarget: "sandbox");
-        string saveAs = ReadString(arguments, "save_as");
+        string saveAs = AgentToolArgReader.ReadString(arguments, "save_as");
 
         ApiResult<string> urlResult = await api.GetGroupFileDownloadUrlAsync((GroupId)context.GroupId, fileId, cancellationToken);
         if (!urlResult.IsSuccess || string.IsNullOrWhiteSpace(urlResult.Data))
@@ -305,13 +320,20 @@ public sealed class GeminiMediaTools : IDisposable
             return AgentToolResult.Failure($"无法获取消息 msg:{messageId}：{msgResult.Message}");
 
         MessageBody body = msgResult.Data.Body;
+        if (context.SessionKind == AgentSessionKind.Group
+            && (long)msgResult.Data.SenderId != context.SenderId
+            && IsProtocolPersonalTrigger(body))
+        {
+            return AgentToolResult.Failure($"消息 msg:{messageId} 属于群内其他成员的个人对话，拒绝跨会话访问。");
+        }
+
         string? url = null;
         string? nameHint = null;
         string? mimeHint = null;
 
         if (body.OfType<AudioSegment>().FirstOrDefault() is { } audio)
         {
-            url      = await ResolveTempUrlAsync(api, audio.Url, audio.ResourceId, cancellationToken);
+            url      = await GeminiHttpHelpers.ResolveTempUrlAsync(api, audio.Url, audio.ResourceId, cancellationToken);
             nameHint = string.Create(CultureInfo.InvariantCulture, $"msg_{messageId}_voice.silk");
             mimeHint = "audio/silk";
         }
@@ -325,13 +347,13 @@ public sealed class GeminiMediaTools : IDisposable
         }
         else if (body.OfType<VideoSegment>().FirstOrDefault() is { } video)
         {
-            url      = await ResolveTempUrlAsync(api, video.Url, video.ResourceId, cancellationToken);
+            url      = await GeminiHttpHelpers.ResolveTempUrlAsync(api, video.Url, video.ResourceId, cancellationToken);
             nameHint = string.Create(CultureInfo.InvariantCulture, $"msg_{messageId}_video.mp4");
             mimeHint = "video/mp4";
         }
         else if (body.OfType<ImageSegment>().FirstOrDefault() is { } image)
         {
-            url      = await ResolveTempUrlAsync(api, image.Url, image.ResourceId, cancellationToken);
+            url      = await GeminiHttpHelpers.ResolveTempUrlAsync(api, image.Url, image.ResourceId, cancellationToken);
             nameHint = string.Create(CultureInfo.InvariantCulture, $"msg_{messageId}_image");
         }
 
@@ -361,8 +383,8 @@ public sealed class GeminiMediaTools : IDisposable
         bool decodedSilk = native?.Kind == GeminiMediaKind.Audio && GeminiSilkDecoder.IsSilkAudio(raw);
         byte[] sandboxBytes = decodedSilk ? native!.Data : raw; // SAFE: decodedSilk 为 true 时 native 非空。
         string effectiveFileName = decodedSilk
-            ? Path.ChangeExtension(SanitizeFileName(fileName), ".wav")
-            : SanitizeFileName(fileName);
+            ? Path.ChangeExtension(GeminiHttpHelpers.SanitizeFileName(fileName), ".wav")
+            : GeminiHttpHelpers.SanitizeFileName(fileName);
         string effectiveMime = native?.MediaType ?? (string.IsNullOrWhiteSpace(declaredMediaType) ? "application/octet-stream" : declaredMediaType);
 
         string? sandboxPath = null;
@@ -431,38 +453,84 @@ public sealed class GeminiMediaTools : IDisposable
                 : await _archive.GetPrivateMessagesAroundAsync(context.SenderId, mid, 0, 0, excludeBotMessages: false, cancellationToken);
             foreach (PluginChatMessage row in around)
             {
+                if (IsOtherUsersPersonalTrigger(context, row))
+                    continue;
                 if (TryFindMediaIdInSegments(row.SegmentsJson, mediaId, out string? name))
                     return (true, name);
             }
         }
 
-        IReadOnlyList<PluginChatMessage> recent = context.SessionKind == AgentSessionKind.Group
-            ? await _archive.QueryGroupMessagesAsync(
-                new GroupChatQuery
-                {
-                    GroupId            = context.GroupId,
-                    ExcludeBotMessages = false,
-                    Limit              = OWNERSHIP_SCAN_LIMIT,
-                    TakeLatest         = true
-                },
-                cancellationToken)
-            : await _archive.QueryPrivateMessagesAsync(
-                new PrivateChatQuery
-                {
-                    FriendUserId       = context.SenderId,
-                    ExcludeBotMessages = false,
-                    Limit              = OWNERSHIP_SCAN_LIMIT,
-                    TakeLatest         = true
-                },
-                cancellationToken);
-
-        foreach (PluginChatMessage row in recent)
+        // 优先命中本轮已通过合法历史查询索引的媒体 ID（可覆盖任意历史深度的群聊记录且已过滤个人对话）。
+        if (_turnTracker?.TryGet(context.TurnId) is { } turnState
+            && turnState.TryGetAuthorizedMedia(mediaId, out string? trackedName))
         {
-            if (TryFindMediaIdInSegments(row.SegmentsJson, mediaId, out string? name))
-                return (true, name);
+            return (true, trackedName);
+        }
+
+        ChatArchiveCursor? beforeCursor = null;
+        for (int page = 0; page < OWNERSHIP_MAX_SCAN_PAGES; page++)
+        {
+            IReadOnlyList<PluginChatMessage> recent = context.SessionKind == AgentSessionKind.Group
+                ? await _archive.QueryGroupMessagesAsync(
+                    new GroupChatQuery
+                    {
+                        GroupId            = context.GroupId,
+                        ExcludeBotMessages = false,
+                        Before             = beforeCursor,
+                        Limit              = OWNERSHIP_SCAN_PAGE_SIZE,
+                        TakeLatest         = true
+                    },
+                    cancellationToken)
+                : await _archive.QueryPrivateMessagesAsync(
+                    new PrivateChatQuery
+                    {
+                        FriendUserId       = context.SenderId,
+                        ExcludeBotMessages = false,
+                        Before             = beforeCursor,
+                        Limit              = OWNERSHIP_SCAN_PAGE_SIZE,
+                        TakeLatest         = true
+                    },
+                    cancellationToken);
+
+            if (recent.Count == 0)
+                break;
+
+            foreach (PluginChatMessage row in recent)
+            {
+                if (IsOtherUsersPersonalTrigger(context, row))
+                    continue;
+                if (TryFindMediaIdInSegments(row.SegmentsJson, mediaId, out string? name))
+                    return (true, name);
+            }
+
+            if (recent.Count < OWNERSHIP_SCAN_PAGE_SIZE)
+                break;
+
+            PluginChatMessage oldest = recent[0];
+            beforeCursor = new ChatArchiveCursor
+            {
+                SentAt = oldest.SentAt,
+                RowId  = oldest.RowId
+            };
         }
 
         return (false, null);
+    }
+
+    private bool IsOtherUsersPersonalTrigger(AgentToolInvocationContext context, PluginChatMessage row)
+    {
+        if (context.SessionKind != AgentSessionKind.Group || row.SenderId == context.SenderId)
+            return false;
+
+        string prefix = (_config?.Value.TriggerPrefix ?? "#").Trim();
+        return GeminiTriggerParser.IsArchivedPersonalTrigger(row.SegmentsJson, _bot.SelfId, prefix);
+    }
+
+    private bool IsProtocolPersonalTrigger(MessageBody body)
+    {
+        string prefix = (_config?.Value.TriggerPrefix ?? "#").Trim();
+        GeminiTriggerMatch? parsed = GeminiTriggerParser.TryParse(body, isGroup: true, _bot.SelfId, prefix);
+        return parsed?.SessionKind == GeminiSessionKind.GroupPersonal;
     }
 
     private static bool TryFindMediaIdInSegments(string? segmentsJson, long targetMediaId, out string? fileName)
@@ -501,6 +569,14 @@ public sealed class GeminiMediaTools : IDisposable
                 return true;
             }
 
+            // 递归扫描归档 reply 段内嵌的 s 子数组。
+            if (item.TryGetProperty("s", out JsonElement replyInner)
+                && replyInner.ValueKind == JsonValueKind.Array
+                && SearchArrayForMediaId(replyInner, targetMediaId, out fileName))
+            {
+                return true;
+            }
+
             if (item.TryGetProperty("msgs", out JsonElement msgs) && msgs.ValueKind == JsonValueKind.Array)
             {
                 foreach (JsonElement fwdMsg in msgs.EnumerateArray())
@@ -529,20 +605,7 @@ public sealed class GeminiMediaTools : IDisposable
             if (doc.RootElement.ValueKind != JsonValueKind.Array)
                 return null;
 
-            foreach (JsonElement item in doc.RootElement.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object) continue;
-                if (item.TryGetProperty("m", out JsonElement mEl)
-                    && mEl.ValueKind == JsonValueKind.Number
-                    && mEl.TryGetInt64(out long mid)
-                    && mid > 0)
-                {
-                    string? name = item.TryGetProperty("n", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
-                        ? nEl.GetString()
-                        : null;
-                    return (mid, name);
-                }
-            }
+            return ExtractFirstMediaFromArray(doc.RootElement);
         }
         catch (JsonException)
         {
@@ -552,63 +615,40 @@ public sealed class GeminiMediaTools : IDisposable
         return null;
     }
 
-    private static async Task<string?> ResolveTempUrlAsync(IBotApi api, string url, string resourceId, CancellationToken ct)
+    private static (long MediaId, string? FileName)? ExtractFirstMediaFromArray(JsonElement array)
     {
-        if (!string.IsNullOrWhiteSpace(url))
-            return url;
-        if (!string.IsNullOrWhiteSpace(resourceId))
+        foreach (JsonElement item in array.EnumerateArray())
         {
-            ApiResult<string> res = await api.GetResourceTempUrlAsync(resourceId, ct);
-            if (res is { IsSuccess: true, Data: { Length: > 0 } resolved })
-                return resolved;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (item.TryGetProperty("m", out JsonElement mEl)
+                && mEl.ValueKind == JsonValueKind.Number
+                && mEl.TryGetInt64(out long mid)
+                && mid > 0)
+            {
+                string? name = item.TryGetProperty("n", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                    ? nEl.GetString()
+                    : null;
+                return (mid, name);
+            }
+
+            if (item.TryGetProperty("s", out JsonElement replyInner)
+                && replyInner.ValueKind == JsonValueKind.Array
+                && ExtractFirstMediaFromArray(replyInner) is { } nested)
+            {
+                return nested;
+            }
         }
 
         return null;
     }
 
-    private async Task<(byte[]? Bytes, string? ContentType, string? Error)> DownloadUrlAsync(
+    private Task<(byte[]? Bytes, string? ContentType, string? Error)> DownloadUrlAsync(
         string            url,
         long              maxBytes,
         CancellationToken ct)
     {
-        try
-        {
-            using HttpResponseMessage response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!response.IsSuccessStatusCode)
-                return (null, null, $"下载附件失败（HTTP {(int)response.StatusCode}）");
-            if (response.Content.Headers.ContentLength > maxBytes)
-                return (null, null, $"附件体积超出上限（{maxBytes / (1024 * 1024)} MiB）");
-
-            await using Stream stream = await response.Content.ReadAsStreamAsync(ct);
-            using MemoryStream ms = new();
-            byte[] buf = new byte[BUFFER_BYTES];
-            int read;
-            while ((read = await stream.ReadAsync(buf, ct)) > 0)
-            {
-                if (ms.Length + read > maxBytes)
-                    return (null, null, $"附件体积超出上限（{maxBytes / (1024 * 1024)} MiB）");
-                ms.Write(buf, 0, read);
-            }
-
-            if (ms.Length == 0)
-                return (null, null, "下载到的附件内容为空");
-
-            return (ms.ToArray(), response.Content.Headers.ContentType?.MediaType, null);
-        }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or IOException && !ct.IsCancellationRequested)
-        {
-            return (null, null, $"下载附件网络异常：{exception.Message}");
-        }
-    }
-
-    private static string SanitizeFileName(string name)
-    {
-        string baseName = Path.GetFileName(name ?? string.Empty).Trim();
-        char[] invalid = Path.GetInvalidFileNameChars();
-        string cleaned = new([.. baseName.Select(c => invalid.Contains(c) || c is '/' or '\\' ? '_' : c)]);
-        if (cleaned.Length == 0 || cleaned == "." || cleaned == "..")
-            return "attachment.bin";
-        return cleaned.Length > 96 ? cleaned[^96..] : cleaned;
+        string tooLarge = $"附件体积超出上限（{maxBytes / (1024 * 1024)} MiB）";
+        return GeminiHttpHelpers.DownloadBoundedAsync(_http, url, maxBytes, tooLarge, "下载附件失败", ct, _logger);
     }
 
     private static string SanitizeToken(string raw)
@@ -619,7 +659,7 @@ public sealed class GeminiMediaTools : IDisposable
 
     private static string ParseTarget(JsonElement args, string defaultTarget)
     {
-        string raw = ReadString(args, "target").ToLowerInvariant();
+        string raw = AgentToolArgReader.ReadString(args, "target").ToLowerInvariant();
         return raw is "model" or "sandbox" or "both" ? raw : defaultTarget;
     }
 
@@ -632,12 +672,12 @@ public sealed class GeminiMediaTools : IDisposable
                 ["media_id"] = new JsonObject
                 {
                     ["type"]        = "integer",
-                    ["description"] = "聊天记录占位中显示的归档媒体编号（如 media:123 中的 123）。"
+                    ["description"] = "聊天记录占位中显示的归档媒体编号（如 media:123 中的 123）；建议同时提供对应 message_id 以精准定位较早历史消息。"
                 },
                 ["message_id"] = new JsonObject
                 {
                     ["type"]        = "integer",
-                    ["description"] = "聊天记录中的协议消息编号（如 msg:456 中的 456）；当未提供 media_id 时按消息读取首个附件。"
+                    ["description"] = "聊天记录中的协议消息编号（如 msg:456 中的 456）；与 media_id 配合可精准定位历史消息，单独提供时按消息读取首个附件。"
                 },
                 ["target"] = new JsonObject
                 {
@@ -684,31 +724,4 @@ public sealed class GeminiMediaTools : IDisposable
             },
             ["required"] = new JsonArray("file_id")
         };
-
-    private static string ReadString(JsonElement obj, string name) =>
-        obj.ValueKind == JsonValueKind.Object
-        && obj.TryGetProperty(name, out JsonElement prop)
-        && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString()?.Trim() ?? string.Empty
-            : string.Empty;
-
-    private static int? TryReadInt(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int v))
-            return v;
-        return null;
-    }
-
-    private static long? TryReadInt64(JsonElement obj, string name)
-    {
-        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement prop))
-            return null;
-        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out long v))
-            return v;
-        if (prop.ValueKind == JsonValueKind.String && long.TryParse(prop.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long s))
-            return s;
-        return null;
-    }
 }

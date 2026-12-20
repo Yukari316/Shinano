@@ -247,12 +247,39 @@ public sealed class GeminiMessageHandler
             }
         }
 
-        // 优先经 Gemini Files API 上传全部入站与历史媒体，避免 Interactions API 因大内联负载在轮询期间超时；
+        GeminiModelSettingsRecord settings = _modelSettings.Current;
+        string model = GeminiModelCapabilities.NormalizeModelId(settings.Model);
+        if (model.Length == 0) model = GeminiModelCapabilities.DEFAULT_MODEL;
+        string effort = settings.Effort.Length == 0 ? string.Empty : GeminiModelCapabilities.NormalizeEffort(model, settings.Effort);
+
+        int totalTimeoutSeconds = Math.Clamp(config.TimeoutSeconds, GeminiApiClient.MIN_TOTAL_TIMEOUT_SEC, GeminiApiClient.MAX_TOTAL_TIMEOUT_SEC);
+        DateTimeOffset turnDeadline = _time.GetUtcNow() + TimeSpan.FromSeconds(totalTimeoutSeconds);
+        using CancellationTokenSource turnTimeoutCts = new();
+        turnTimeoutCts.CancelAfter(TimeSpan.FromSeconds(totalTimeoutSeconds));
+        using SlowReplyNoticeGuard slowNotice = StartSlowReplyNotice(e, config.SlowReplyNoticeSeconds);
+
+        // 优先经 Gemini Files API 上传全部入站与历史媒体，并受整轮 TimeoutSeconds / deadline 约束；
         // 仅对 Files API 不可用而回退为内联字节的图片/媒体应用 14 MiB 内联体积预算压缩。
-        (List<GeminiMediaPart> preparedPromptImages, List<IndexedMedia> preparedHistoryImages, List<GeminiMediaPart> preparedNativeMedia, bool promptTooLarge) =
-            await PrepareTurnMediaAsync(lease.SessionKey, config, apiKey, input.Images, autoHistory.LoadedImages, input.NativeMedia, CancellationToken.None);
+        List<GeminiMediaPart> preparedPromptImages;
+        List<IndexedMedia> preparedHistoryImages;
+        List<GeminiMediaPart> preparedNativeMedia;
+        bool promptTooLarge;
+        try
+        {
+            (preparedPromptImages, preparedHistoryImages, preparedNativeMedia, promptTooLarge) =
+                await PrepareTurnMediaAsync(lease.SessionKey, config, apiKey, input.Images, autoHistory.LoadedImages, input.NativeMedia, turnTimeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            await slowNotice.FinishBeforeReplyAsync();
+            _logger.LogWarning("Gemini 上传入站媒体至 Files API 超出整轮总超时（{TimeoutSec} 秒）：{Session}，发言者 {UserId}", totalTimeoutSeconds, session, (long)userId);
+            await FailRequestAsync(e, lease, ticket, model, ReplyTexts.REQUEST_TIMEOUT);
+            return;
+        }
+
         if (promptTooLarge)
         {
+            await slowNotice.FinishBeforeReplyAsync();
             ReleaseTurn(lease, ticket);
             _logger.LogWarning("Gemini 输入媒体压缩与 Files API 均无法满足体积上限：{Session}，发言者 {UserId}", session, (long)userId);
             await e.ReplyAsync(new MessageBody(input.NativeMedia.Count > 0 ? ReplyTexts.MEDIA_TOO_LARGE : ReplyTexts.IMAGE_TOO_LARGE));
@@ -273,11 +300,6 @@ public sealed class GeminiMessageHandler
             preparedHistoryImages,
             preparedPromptImages.Count,
             input.RawAttachments);
-
-        GeminiModelSettingsRecord settings = _modelSettings.Current;
-        string model = GeminiModelCapabilities.NormalizeModelId(settings.Model);
-        if (model.Length == 0) model = GeminiModelCapabilities.DEFAULT_MODEL;
-        string effort = settings.Effort.Length == 0 ? string.Empty : GeminiModelCapabilities.NormalizeEffort(model, settings.Effort);
 
         AgentSessionKind toolSessionKind = ToAgentSessionKind(sessionKind);
         IReadOnlyList<RegisteredAgentTool> activeTools = ResolveActiveTools(sessionKind);
@@ -319,7 +341,8 @@ public sealed class GeminiMessageHandler
             IncludeThoughts       = config.IncludeThoughts,
             EnableGoogleSearch    = config.EnableGoogleSearch,
             MaxSearchSources      = config.MaxSearchSources,
-            TimeoutSeconds        = config.TimeoutSeconds
+            TimeoutSeconds        = config.TimeoutSeconds,
+            Deadline              = turnDeadline
         };
 
         AgentToolInvocationContext invocationContext = new()
@@ -334,11 +357,10 @@ public sealed class GeminiMessageHandler
         };
 
         using IDisposable? turnScope = isGroup
-            ? _turnTracker.BeginTurn(turnId, autoHistory.OldestCursor, turnConsumedIds, memberNames)
+            ? _turnTracker.BeginTurn(turnId, autoHistory.OldestCursor, turnConsumedIds, memberNames, autoHistory.Messages)
             : null;
         using IDisposable sandboxBinding = _sandboxManager.BindTurn(turnId, lease.SessionKey, invocationContext, activeTools, input.RawAttachments);
         using TurnOutboundScope outboundScope = _outboundSender.BeginTurn(turnId);
-        using SlowReplyNoticeGuard slowNotice = StartSlowReplyNotice(e, config.SlowReplyNoticeSeconds);
 
         GeminiTurnExecutionResult execution;
         try
@@ -504,17 +526,23 @@ public sealed class GeminiMessageHandler
         IReadOnlyList<GeminiMediaPart> nativeMedia,
         CancellationToken              ct)
     {
-        List<GeminiMediaPart> uriPromptImages = [];
+        GeminiMediaPart?[] orderedPrompt = new GeminiMediaPart?[promptImages.Count];
         List<GeminiMediaPart> inlinePromptImages = [];
-        foreach (GeminiMediaPart img in promptImages)
+        List<int> inlinePromptSlots = [];
+        for (int i = 0; i < promptImages.Count; i++)
         {
-            GeminiMediaPart? uploaded = await _filesClient.UploadOrFallbackAsync(sessionKey, config.BaseUrl, config.ProxyUrl, apiKey, img, ct);
+            GeminiMediaPart? uploaded = await _filesClient.UploadOrFallbackAsync(sessionKey, config.BaseUrl, config.ProxyUrl, apiKey, promptImages[i], ct);
             if (uploaded is null)
                 return ([], [], [], true);
             if (!string.IsNullOrWhiteSpace(uploaded.FileUri))
-                uriPromptImages.Add(uploaded);
+            {
+                orderedPrompt[i] = uploaded;
+            }
             else
+            {
                 inlinePromptImages.Add(uploaded);
+                inlinePromptSlots.Add(i);
+            }
         }
 
         List<IndexedMedia> uriHistoryImages = [];
@@ -557,12 +585,43 @@ public sealed class GeminiMessageHandler
             if (budget.PromptExceededBudget)
                 return ([], [], [], true);
 
-            uriPromptImages.AddRange(budget.PromptImages);
+            for (int i = 0; i < budget.PromptImages.Count && i < inlinePromptSlots.Count; i++)
+                orderedPrompt[inlinePromptSlots[i]] = budget.PromptImages[i];
+
             uriHistoryImages.AddRange(budget.KeptHistoryImages);
             uriHistoryImages.Sort((a, b) => a.Key.CompareTo(b.Key));
         }
 
-        return (uriPromptImages, uriHistoryImages, preparedNative, false);
+        List<GeminiMediaPart> finalPromptImages = [.. orderedPrompt.OfType<GeminiMediaPart>()];
+        return (finalPromptImages, uriHistoryImages, preparedNative, false);
+    }
+
+    /// <summary>按 Gemini 专用面板卡片总开关判断内置工具当前是否可用（语音合成/克隆依赖沙箱工作区暂存）。</summary>
+    internal static bool IsCardManagedToolAvailable(
+        string toolName,
+        bool   sandboxEnabled,
+        bool   speechEnabled,
+        bool   cloneEnabled)
+    {
+        if (!sandboxEnabled && toolName is GeminiSandboxTools.TOOL_SANDBOX_EXEC
+                                        or GeminiSandboxTools.TOOL_SANDBOX_FILES
+                                        or GeminiSpeechClient.TOOL_TTS_SYNTHESIZE
+                                        or GeminiSpeechClient.TOOL_TTS_CLONE)
+        {
+            return false;
+        }
+
+        if (!speechEnabled && toolName is GeminiSpeechClient.TOOL_TTS_LIST_VOICES
+                                       or GeminiSpeechClient.TOOL_TTS_SYNTHESIZE
+                                       or GeminiSpeechClient.TOOL_TTS_CLONE)
+        {
+            return false;
+        }
+
+        if (!cloneEnabled && toolName == GeminiSpeechClient.TOOL_TTS_CLONE)
+            return false;
+
+        return true;
     }
 
     private IReadOnlyList<RegisteredAgentTool> ResolveActiveTools(GeminiSessionKind sessionKind)
@@ -577,15 +636,8 @@ public sealed class GeminiMessageHandler
             _toolSettings.ToolCallEnabled,
             _agentTools.GetAvailableTools(),
             (name, isReadOnly) =>
-            {
-                if (!sandboxEnabled && name is GeminiSandboxTools.TOOL_SANDBOX_EXEC or GeminiSandboxTools.TOOL_SANDBOX_FILES)
-                    return false;
-                if (!speechEnabled && name is GeminiSpeechClient.TOOL_TTS_LIST_VOICES or GeminiSpeechClient.TOOL_TTS_SYNTHESIZE or GeminiSpeechClient.TOOL_TTS_CLONE)
-                    return false;
-                if (!cloneEnabled && name == GeminiSpeechClient.TOOL_TTS_CLONE)
-                    return false;
-                return _toolSettings.IsToolEnabled(name, isReadOnly);
-            });
+                IsCardManagedToolAvailable(name, sandboxEnabled, speechEnabled, cloneEnabled)
+                && _toolSettings.IsToolEnabled(name, isReadOnly));
     }
 
     /// <summary>将 Gemini 对话上下文类型映射为跨插件 Agent 工具的会话范围（群聊不区分群共享与群内个人）。</summary>

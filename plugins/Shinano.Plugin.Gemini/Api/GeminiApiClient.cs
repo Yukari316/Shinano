@@ -55,8 +55,6 @@ public sealed class GeminiApiClient : IDisposable
     private const int    MAX_CONSECUTIVE_POLL_FAILURES      = 3;
     private const int    MAX_RATE_LIMIT_BACKOFF_SEC         = 60;
     private const int    MAX_RATE_LIMIT_EXPONENT            = 4;
-    private const int    POOLED_CONNECTION_LIFETIME_MIN     = 10;
-    private const int    POOLED_CONNECTION_IDLE_TIMEOUT_SEC = 90;
     private const int    MAX_EXCEPTION_CHAIN_DEPTH          = 8;
 
     private readonly ILogger<GeminiApiClient>                 _logger;
@@ -740,7 +738,7 @@ public sealed class GeminiApiClient : IDisposable
             {
                 HttpMessageHandler handler = factory is not null
                     ? factory(proxy)
-                    : CreateHandler(proxy);
+                    : GeminiHttpHelpers.CreateProxyHandler(proxy, PHASE_CREATE);
                 return new HttpClient(handler, disposeHandler: true)
                 {
                     // 单次短请求与整轮任务均通过 CancellationTokenSource 控制精确超时。
@@ -748,26 +746,6 @@ public sealed class GeminiApiClient : IDisposable
                 };
             },
             _handlerFactory);
-    }
-
-    private static SocketsHttpHandler CreateHandler(string proxyUrl)
-    {
-        SocketsHttpHandler handler = new()
-        {
-            PooledConnectionLifetime    = TimeSpan.FromMinutes(POOLED_CONNECTION_LIFETIME_MIN),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(POOLED_CONNECTION_IDLE_TIMEOUT_SEC),
-            AutomaticDecompression      = DecompressionMethods.GZip | DecompressionMethods.Deflate
-        };
-        if (proxyUrl.Length > 0)
-        {
-            if (!Uri.TryCreate(proxyUrl, UriKind.Absolute, out Uri? proxyUri))
-                throw new GeminiApiException($"代理地址格式无效：{proxyUrl}", phase: PHASE_CREATE);
-
-            handler.UseProxy = true;
-            handler.Proxy = new WebProxy(proxyUri);
-        }
-
-        return handler;
     }
 
     private static TimeSpan GetPollInterval(TimeSpan elapsed) =>
@@ -978,17 +956,8 @@ public sealed class GeminiApiClient : IDisposable
             ? parsed
             : null;
 
-    private static string NormalizeBaseUrl(string baseUrl)
-    {
-        string trimmed = baseUrl.Trim().TrimEnd('/');
-        if (trimmed.EndsWith("/" + API_VERSION_PATH, StringComparison.OrdinalIgnoreCase))
-            trimmed = trimmed[..^(API_VERSION_PATH.Length + 1)];
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            throw new GeminiApiException($"API Base URL 格式无效：{baseUrl}", phase: PHASE_CREATE);
-
-        return trimmed;
-    }
+    private static string NormalizeBaseUrl(string baseUrl) =>
+        GeminiHttpHelpers.NormalizeGeminiBaseUrl(baseUrl, PHASE_CREATE);
 
     private static JsonDocument ParseJson(string body, string phase, TimeSpan elapsed)
     {
