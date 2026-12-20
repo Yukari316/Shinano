@@ -169,6 +169,83 @@ public sealed class ChatArchiveStoreTests
         Assert.Equal([5001L, 5002L, 5004L, 5005L, 5006L], [.. around.Select(r => r.MessageId)]);
     }
 
+    [Fact]
+    public async Task QueryPrivateMessages_IsolatesFromSameIdGroupAndSupportsAroundAnchor()
+    {
+        HostInfrastructure infrastructure = _fixture.Ready;
+        long sharedNumericId = Random.Shared.NextInt64(10_000_000, 99_000_000);
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+
+        // 同数值 ID 下分别写入群消息与好友私聊消息，验证私聊查询严格按 ConversationType.Friend 隔离。
+        await infrastructure.ChatArchive.InsertAsync(
+            SELF_ID,
+            new ArchivedChatMessage
+            {
+                SentAt           = t0,
+                StatDate         = DateOnly.FromDateTime(t0.UtcDateTime),
+                ConversationType = ChatConversationType.Group,
+                ConversationId   = sharedNumericId,
+                SenderId         = 8888,
+                MessageId        = 7000,
+                Text             = "group-msg",
+                Segments         = null,
+                Flags            = ChatArchiveFlags.None,
+                Counts           = new ChatMessageCounts { CharCount = 9 }
+            },
+            Token);
+
+        (long SenderId, long MessageId, DateTimeOffset SentAt, string Text)[] privateSeed =
+        [
+            (sharedNumericId, 7001, t0.AddSeconds(1), "p1"),
+            (SELF_ID, 7002, t0.AddSeconds(2), "bot-p2"),
+            (sharedNumericId, 7003, t0.AddSeconds(3), "p3"),
+            (sharedNumericId, 7004, t0.AddSeconds(4), "p4")
+        ];
+        foreach ((long senderId, long messageId, DateTimeOffset sentAt, string text) in privateSeed)
+        {
+            await infrastructure.ChatArchive.InsertAsync(
+                SELF_ID,
+                new ArchivedChatMessage
+                {
+                    SentAt           = sentAt,
+                    StatDate         = DateOnly.FromDateTime(sentAt.UtcDateTime),
+                    ConversationType = ChatConversationType.Friend,
+                    ConversationId   = sharedNumericId,
+                    SenderId         = senderId,
+                    MessageId        = messageId,
+                    Text             = text,
+                    Segments         = null,
+                    Flags            = ChatArchiveFlags.None,
+                    Counts           = new ChatMessageCounts { CharCount = text.Length }
+                },
+                Token);
+        }
+
+        IReadOnlyList<ChatMessageRecord> latest = await infrastructure.ChatArchive.QueryPrivateMessagesAsync(
+            SELF_ID,
+            sharedNumericId,
+            excludeSenderId: SELF_ID,
+            excludeMessageId: null,
+            after: null,
+            before: null,
+            from: null,
+            to: null,
+            limit: 10,
+            takeLatest: true,
+            Token);
+        Assert.Equal([7001L, 7003L, 7004L], [.. latest.Select(r => r.MessageId)]);
+
+        IReadOnlyList<ChatMessageRecord> around = await infrastructure.ChatArchive.GetPrivateMessagesAroundAsync(
+            SELF_ID,
+            sharedNumericId,
+            anchorMessageId: 7003L,
+            beforeCount: 2,
+            afterCount: 2,
+            excludeSenderId: SELF_ID,
+            Token);
+        Assert.Equal([7001L, 7003L, 7004L], [.. around.Select(r => r.MessageId)]);
+    }
+
     private string Schema => _fixture.Schemas.Account(SELF_ID);
 
     private static ArchivedChatMessage Message(ChatArchiveFlags flags, DateTimeOffset sentAt) =>

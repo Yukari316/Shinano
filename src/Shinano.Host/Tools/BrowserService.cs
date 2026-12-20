@@ -19,12 +19,15 @@ public sealed class BrowserService : IAsyncDisposable
     /// <summary>浏览器数据所在目录名，位于部署数据目录下。</summary>
     public const string DIRECTORY_NAME = "browser";
 
-    private const string CHROME_DIRECTORY   = "chrome";
-    private const string PROFILES_DIRECTORY = "profiles";
-    private const string STABLE_URL         = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json";
-    private const string MILESTONES_URL     = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json";
-    private const string STABLE_CHANNEL     = "Stable";
-    private const int    LAUNCH_TIMEOUT_MS  = 60_000;
+    private const string CHROME_DIRECTORY      = "chrome";
+    private const string PROFILES_DIRECTORY    = "profiles";
+    private const string RENDER_TEMP_DIRECTORY = "render-temp";
+    private const string RENDER_PROFILE_PREFIX = "shinano-doc-render-";
+    private const string STABLE_URL            = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json";
+    private const string MILESTONES_URL        = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json";
+    private const string STABLE_CHANNEL        = "Stable";
+    private const int    LAUNCH_TIMEOUT_MS     = 60_000;
+    private const int    KILL_WAIT_TIMEOUT_MS  = 3_000;
 
     private static readonly TimeSpan ResolveInterval        = TimeSpan.FromDays(1);
     private static readonly TimeSpan DefaultRenderIdleDelay = TimeSpan.FromMinutes(2);
@@ -37,13 +40,18 @@ public sealed class BrowserService : IAsyncDisposable
         "--window-size=1920,1080"
     ];
 
+    // 离网渲染浏览器：在网络层封死域名解析与所有真实连接（含环回 IP），仅经 CDP 拦截应答本地虚拟源。
     private static readonly string[] RenderArguments =
     [
         "--lang=zh-CN",
         "--window-size=1600,1200",
         "--disable-extensions",
         "--disable-background-networking",
-        "--font-render-hinting=none"
+        "--font-render-hinting=none",
+        // PuppeteerSharp 以空格拼接 ProcessStartInfo.Arguments，含空格的值须用引号包裹以免被拆分为多参数。
+        "--host-resolver-rules=\"MAP * ~NOTFOUND\"",
+        "--proxy-server=http://127.0.0.1:0",
+        "--proxy-bypass-list=<-loopback>"
     ];
 
     private readonly BrowserOptions                              _options;
@@ -144,8 +152,8 @@ public sealed class BrowserService : IAsyncDisposable
     }
 
     /// <summary>
-    /// 在宿主专用的轻量渲染浏览器中创建临时页面执行回调，回调结束后立即关闭该页面；
-    /// 底层浏览器进程在空闲指定时长后自动关闭回收，无需建立插件持久用户目录或反爬伪装。
+    /// 在宿主专用的轻量离网渲染浏览器中创建隔离的无痕上下文与临时页面执行回调，回调结束后立即销毁无痕上下文；
+    /// 超时、取消或关闭失败时立即重启渲染进程，底层进程在空闲指定时长后自动关闭回收。
     /// </summary>
     internal async Task<T> RunRenderPageAsync<T>(Func<IPage, Task<T>> action, CancellationToken cancellationToken)
     {
@@ -156,14 +164,32 @@ public sealed class BrowserService : IAsyncDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             CancelRenderIdleTimerLocked();
 
-            IPage page = await OpenRenderPageLockedAsync(cancellationToken);
+            (IBrowserContext renderContext, IPage page) = await OpenRenderPageLockedAsync(cancellationToken);
+            void OnPopup(object? sender, PopupEventArgs args)
+            {
+                if (args.PopupPage is not null)
+                    _ = ClosePageQuietlyAsync(args.PopupPage);
+            }
+
+            page.Popup += OnPopup;
+            bool needsRestart = false;
+            Task<T> actionTask = action(page);
             try
             {
-                return await action(page);
+                return await actionTask.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                needsRestart = true;
+                ObserveAbandonedTask(actionTask);
+                throw;
             }
             finally
             {
-                await ClosePageQuietlyAsync(page);
+                page.Popup -= OnPopup;
+                bool closed = await CloseRenderContextQuietlyAsync(page, renderContext);
+                if (needsRestart || !closed)
+                    await CloseRenderBrowserLockedAsync();
             }
         }
         finally
@@ -195,15 +221,15 @@ public sealed class BrowserService : IAsyncDisposable
         _http.Dispose();
     }
 
-    private async Task<IPage> OpenRenderPageLockedAsync(CancellationToken cancellationToken)
+    private async Task<(IBrowserContext Context, IPage Page)> OpenRenderPageLockedAsync(CancellationToken cancellationToken)
     {
         if (_renderBrowser is { IsClosed: false, IsConnected: true })
         {
             try
             {
-                return await _renderBrowser.NewPageAsync();
+                return await CreateIsolatedRenderPageAsync(_renderBrowser, cancellationToken);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning(exception, "复用宿主文档渲染浏览器创建页面失败，尝试重启渲染浏览器");
                 await CloseRenderBrowserLockedAsync();
@@ -215,20 +241,57 @@ public sealed class BrowserService : IAsyncDisposable
         }
 
         string executable = await ExecutableAsync(cancellationToken);
-        string tempProfile = Directory.CreateTempSubdirectory("shinano-doc-render-").FullName;
+        string renderTempRoot = Path.Combine(_root, RENDER_TEMP_DIRECTORY);
+        Directory.CreateDirectory(renderTempRoot);
+        CleanupStaleRenderProfiles(renderTempRoot);
+
+        string tempProfile = Path.Combine(renderTempRoot, $"{RENDER_PROFILE_PREFIX}{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempProfile);
         try
         {
-            IBrowser browser = await Puppeteer.LaunchAsync(RenderLaunchOptions(executable, tempProfile));
+            IBrowser browser = await Puppeteer.LaunchAsync(RenderLaunchOptions(executable, tempProfile)).WaitAsync(cancellationToken);
             _renderBrowser          = browser;
             _renderProfileDirectory = tempProfile;
             _logger.LogInformation("已启动宿主文档渲染浏览器：{Executable}", executable);
-            return await browser.NewPageAsync();
+            return await CreateIsolatedRenderPageAsync(browser, cancellationToken);
         }
         catch (Exception exception)
         {
-            DeleteDirectoryQuietly(tempProfile);
+            if (_renderBrowser is not null)
+                await CloseRenderBrowserLockedAsync();
+            else
+                DeleteDirectoryQuietly(tempProfile);
+
+            if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                throw;
+
             _logger.LogWarning(exception, "启动宿主文档渲染浏览器失败：{Executable}", executable);
             throw new InvalidOperationException($"文档渲染浏览器启动失败：{exception.Message}", exception);
+        }
+    }
+
+    private static async Task<(IBrowserContext Context, IPage Page)> CreateIsolatedRenderPageAsync(
+        IBrowser          browser,
+        CancellationToken cancellationToken)
+    {
+        IBrowserContext context = await browser.CreateBrowserContextAsync().WaitAsync(cancellationToken);
+        try
+        {
+            IPage page = await context.NewPageAsync().WaitAsync(cancellationToken);
+            return (context, page);
+        }
+        catch
+        {
+            try
+            {
+                await context.CloseAsync().WaitAsync(CloseTimeout);
+            }
+            catch
+            {
+                // 清理失败交由调用方重启浏览器处理。
+            }
+
+            throw;
         }
     }
 
@@ -308,7 +371,11 @@ public sealed class BrowserService : IAsyncDisposable
                 _logger.LogWarning(exception, "关闭宿主文档渲染浏览器失败，结束其进程");
                 try
                 {
-                    browser.Process?.Kill(entireProcessTree: true);
+                    if (browser.Process is { } process)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(KILL_WAIT_TIMEOUT_MS);
+                    }
                 }
                 catch
                 {
@@ -332,29 +399,78 @@ public sealed class BrowserService : IAsyncDisposable
             DeleteDirectoryQuietly(profile);
     }
 
-    private async Task ClosePageQuietlyAsync(IPage page)
+    private async Task<bool> CloseRenderContextQuietlyAsync(IPage page, IBrowserContext context)
+    {
+        bool pageClosed = await ClosePageQuietlyAsync(page);
+        bool contextClosed = true;
+        try
+        {
+            await context.CloseAsync().WaitAsync(CloseTimeout);
+        }
+        catch (Exception exception)
+        {
+            contextClosed = false;
+            _logger.LogDebug(exception, "关闭文档渲染无痕上下文失败，将重启渲染浏览器");
+        }
+
+        return pageClosed && contextClosed;
+    }
+
+    private async Task<bool> ClosePageQuietlyAsync(IPage page)
     {
         try
         {
             if (!page.IsClosed)
                 await page.CloseAsync().WaitAsync(CloseTimeout);
+            return true;
         }
         catch (Exception exception)
         {
             _logger.LogDebug(exception, "关闭文档渲染临时页面失败");
+            return false;
+        }
+    }
+
+    private static void ObserveAbandonedTask(Task task) =>
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+    private void CleanupStaleRenderProfiles(string renderTempRoot)
+    {
+        try
+        {
+            foreach (string dir in Directory.EnumerateDirectories(renderTempRoot, $"{RENDER_PROFILE_PREFIX}*"))
+                DeleteDirectoryQuietly(dir);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogDebug(exception, "清扫残留文档渲染临时目录失败：{Root}", renderTempRoot);
         }
     }
 
     private void DeleteDirectoryQuietly(string directory)
     {
-        try
+        const int MAX_ATTEMPTS = 3;
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)
         {
-            if (Directory.Exists(directory))
+            try
+            {
+                if (!Directory.Exists(directory)) return;
                 Directory.Delete(directory, recursive: true);
-        }
-        catch (Exception exception)
-        {
-            _logger.LogDebug(exception, "清理文档渲染临时目录失败：{Directory}", directory);
+                return;
+            }
+            catch (Exception exception) when (attempt < MAX_ATTEMPTS && exception is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(attempt * 120);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogDebug(exception, "清理文档渲染临时目录失败：{Directory}", directory);
+                return;
+            }
         }
     }
 

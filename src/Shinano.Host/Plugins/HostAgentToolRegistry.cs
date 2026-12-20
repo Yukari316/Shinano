@@ -240,11 +240,11 @@ public sealed partial class HostAgentToolRegistry
         }
     }
 
-    // 宿主层沿用分级默认：有持久化覆盖记录时以记录为准，否则只读工具默认启用、有副作用工具默认停用。
+    // 宿主层沿用分级默认：有持久化覆盖记录时以记录为准，否则优先取工具声明的 DefaultHostEnabled，未声明时只读默认启用、有副作用默认停用。
     private bool ResolveHostEnabledLocked(ToolItem item) =>
         _persistedStates.TryGetValue(item.Definition.Name, out bool explicitEnabled)
             ? explicitEnabled
-            : item.Definition.IsReadOnly;
+            : item.Definition.DefaultHostEnabled ?? item.Definition.IsReadOnly;
 
     private static RegisteredAgentTool ToRegistered(ToolItem item, bool pluginEnabled, bool hostEnabled) =>
         new()

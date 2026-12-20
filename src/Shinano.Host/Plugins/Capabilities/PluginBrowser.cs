@@ -1,3 +1,4 @@
+using PuppeteerSharp;
 using Shinano.Framework.Plugins;
 using Shinano.Host.Tools;
 
@@ -18,6 +19,10 @@ internal sealed class PluginBrowser : IPluginBrowser
 
     /// <inheritdoc />
     public Task<IBrowserSession> OpenAsync(CancellationToken cancellationToken) => _service.OpenAsync(_pluginId, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<T> RunOfflineRenderAsync<T>(Func<IPage, Task<T>> action, CancellationToken cancellationToken) =>
+        _service.RunRenderPageAsync(action, cancellationToken);
 
     /// <inheritdoc />
     public Task ClearProfileAsync(CancellationToken cancellationToken) => _service.ClearProfileAsync(_pluginId, cancellationToken);

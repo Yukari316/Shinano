@@ -531,7 +531,7 @@ public sealed class CardRendererTests
     }
 
     [Fact]
-    public void SvgMarkupHelper_DetectsSvgBytesAndStripsScripts()
+    public void SvgMarkupHelper_DetectsSvgBytesAndShellHtmlEnforcesStrictCsp()
     {
         byte[] rawSvg = System.Text.Encoding.UTF8.GetBytes("<svg width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\"/></svg>");
         byte[] bomXmlSvg = [0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 10 10\"></svg>")];
@@ -545,12 +545,14 @@ public sealed class CardRendererTests
         Assert.False(SvgMarkupHelper.TryExtractSvgText(png, out _));
         Assert.False(SvgMarkupHelper.TryExtractSvgText(incomplete, out _));
 
-        string sanitized = SvgMarkupHelper.SanitizeSvg(
-            "<svg onload=\"alert(1)\"><script>evil()</script><script src=\"x\"/><a href=\"javascript:void(0)\"><rect width=\"10\" height=\"10\"/></a></svg>");
-        Assert.DoesNotContain("<script", sanitized, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("onload=", sanitized, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("javascript:", sanitized, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("<rect width=\"10\" height=\"10\"/>", sanitized);
+        string svgOnlyShell = BrowserDiagramRenderer.BuildShellHtml(includeMermaid: false);
+        Assert.Contains("Content-Security-Policy", svgOnlyShell, StringComparison.Ordinal);
+        Assert.Contains("script-src 'none'", svgOnlyShell, StringComparison.Ordinal);
+        Assert.Contains("frame-src 'none'", svgOnlyShell, StringComparison.Ordinal);
+        Assert.Contains("connect-src 'none'", svgOnlyShell, StringComparison.Ordinal);
+
+        string mermaidShell = BrowserDiagramRenderer.BuildShellHtml(includeMermaid: true);
+        Assert.Contains("script-src https://render.shinano.invalid/mermaid.min.js", mermaidShell, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -758,6 +760,84 @@ public sealed class CardRendererTests
 
         Assert.Single(diagramOnly.Pages);
         Assert.Equal(diagramPng, diagramOnly.Pages[0]);
+    }
+
+    [Fact]
+    public async Task RenderDocumentAsync_HandlesEmptyPaginationZeroMaxBytesAndTransparentJpegFallback()
+    {
+        CardRenderer renderer = new(TestRendering.Fonts, new RenderingOptions { Width = TestRendering.WIDTH });
+
+        // 1. 空白或仅含引用链接定义的 Markdown 触发分页时不抛出越界异常。
+        RenderedDocument emptyPaged = await renderer.RenderDocumentAsync(
+            new DocumentCard
+            {
+                Markdown      = "[ref]: https://example.com",
+                MaxPageHeight = 150,
+                MaxPageBytes  = 128
+            },
+            TestContext.Current.CancellationToken);
+        Assert.Single(emptyPaged.Pages);
+        Assert.NotEmpty(emptyPaged.Image);
+
+        // 2. MaxPageBytes = 0 表示不限体积，分页后每页仍保持 PNG 而非降级 JPEG。
+        string longText = string.Join("\n\n", Enumerable.Range(1, 30).Select(i => $"第 {i} 段正文内容用于触发多页切分验证。"));
+        RenderedDocument zeroMaxBytes = await renderer.RenderDocumentAsync(
+            new DocumentCard
+            {
+                Markdown      = longText,
+                MaxPageHeight = 900,
+                MaxPageBytes  = 0
+            },
+            TestContext.Current.CancellationToken);
+        Assert.True(zeroMaxBytes.Pages.Count >= 2);
+        foreach (byte[] page in zeroMaxBytes.Pages)
+        {
+            Assert.True(page.Length >= 4);
+            Assert.Equal([0x89, 0x50, 0x4E, 0x47], page[..4]);
+        }
+
+        // 3. 含透明通道的独立 PNG 超出 MaxPageBytes 降级为 JPEG 时必须铺白底，不得变纯黑底。
+        byte[] noisyTransparentPng = CreateNoisyTransparentPng(600, 900);
+        int byteCap = Math.Max(10_000, noisyTransparentPng.Length / 2);
+        RenderedDocument splitTransparent = await renderer.RenderDocumentAsync(
+            new DocumentCard
+            {
+                Markdown      = "前文说明。\n\n![透明底图](alpha)\n\n后文说明。",
+                Images        = new Dictionary<string, byte[]> { ["alpha"] = noisyTransparentPng },
+                MaxPageHeight = 900,
+                MaxPageBytes  = byteCap
+            },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(3, splitTransparent.Pages.Count);
+        byte[] standalone = splitTransparent.Pages[1];
+        Assert.True(standalone.Length >= 2 && standalone[0] == 0xFF && standalone[1] == 0xD8);
+        using SKBitmap decoded = Decode(standalone);
+        // 左上角原为全透明区域，转 JPEG 后必须呈现接近纸白（>240）而非纯黑。
+        SKColor corner = decoded.GetPixel(10, 10);
+        Assert.True(corner.Red > 240 && corner.Green > 240 && corner.Blue > 240, $"意外背景色：{corner}");
+    }
+
+    private static byte[] CreateNoisyTransparentPng(int width, int height)
+    {
+        SKImageInfo info = new(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using SKSurface surface = SKSurface.Create(info);
+        surface.Canvas.Clear(SKColors.Transparent);
+        Random rng = new(42);
+        using SKPaint paint = new();
+        // 下半部分铺高熵噪点拉高 PNG 体积，上半部分保持全透明用于验证白底合成。
+        for (int y = height / 2; y < height; y += 2)
+        {
+            for (int x = 0; x < width; x += 2)
+            {
+                paint.Color = new SKColor((byte)rng.Next(256), (byte)rng.Next(256), (byte)rng.Next(256), 255);
+                surface.Canvas.DrawRect(x, y, 2, 2, paint);
+            }
+        }
+
+        using SKImage snapshot = surface.Snapshot();
+        using SKData data = snapshot.Encode(SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
     }
 
     private static void AssertEndfieldCardFrame(byte[] pageBytes)

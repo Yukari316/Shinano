@@ -215,16 +215,26 @@ public sealed class CardRenderer : IPluginImages
             }
 
             // 纯文字/代码块/公式超限或 Separate 模式：按正文行间空白带切为多页，每页独立绘制完整终末地边框与页码页脚。
-            IReadOnlyList<(float Top, float Bottom)> ranges = PlanPictureSlices(content, contentHeight, card, maxPageHeight, maxPageBytes, singleImage);
+            (IReadOnlyList<(float Top, float Bottom)> ranges, byte[]? reusedSingle) =
+                PlanPictureSlices(content, contentHeight, card, maxPageHeight, maxPageBytes, singleImage);
             List<byte[]> pages = new(ranges.Count);
-            for (int i = 0; i < ranges.Count; i++)
+            if (ranges.Count == 1 && reusedSingle is not null)
             {
-                (float sliceTop, float sliceBottom) = ranges[i];
-                string pageFooterRight = FormatPageFooterRight(card.FooterRight, i + 1, ranges.Count);
-                byte[] pageBytes = Render(
-                    canvas => DocumentRenderer.DrawPage(canvas, content, sliceTop, sliceBottom, card.Note, pageFooterRight),
-                    card.MaxPageBytes);
-                pages.Add(pageBytes);
+                pages.Add(reusedSingle);
+            }
+            else
+            {
+                for (int i = 0; i < ranges.Count; i++)
+                {
+                    (float sliceTop, float sliceBottom) = ranges[i];
+                    string? pageFooterRight = ranges.Count > 1
+                        ? FormatPageFooterRight(card.FooterRight, i + 1, ranges.Count)
+                        : card.FooterRight;
+                    byte[] pageBytes = Render(
+                        canvas => DocumentRenderer.DrawPage(canvas, content, sliceTop, sliceBottom, card.Note, pageFooterRight),
+                        card.MaxPageBytes);
+                    pages.Add(pageBytes);
+                }
             }
 
             return new RenderedDocument
@@ -265,14 +275,17 @@ public sealed class CardRenderer : IPluginImages
                         ownedPictures.Add(picture);
                         if (height <= 0.5f) break;
 
-                        IReadOnlyList<(float Top, float Bottom)> slices = PlanPictureSlices(picture, height, card, maxPageHeight, maxPageBytes, preRenderedSingle: null);
-                        foreach ((float top, float bottom) in slices)
+                        (IReadOnlyList<(float Top, float Bottom)> slices, byte[]? cachedSingle) =
+                            PlanPictureSlices(picture, height, card, maxPageHeight, maxPageBytes, preRenderedSingle: null);
+                        for (int i = 0; i < slices.Count; i++)
                         {
+                            (float top, float bottom) = slices[i];
                             plannedEntries.Add(new PlannedCardSlice
                             {
-                                Picture     = picture,
-                                SliceTop    = top,
-                                SliceBottom = bottom
+                                Picture          = picture,
+                                SliceTop         = top,
+                                SliceBottom      = bottom,
+                                PreRenderedBytes = slices.Count == 1 ? cachedSingle : null
                             });
                             totalCardPages++;
                         }
@@ -294,6 +307,12 @@ public sealed class CardRenderer : IPluginImages
                     case PlannedCardSlice slice:
                     {
                         cardPageIndex++;
+                        if (totalCardPages == 1 && slice.PreRenderedBytes is not null)
+                        {
+                            pages.Add(slice.PreRenderedBytes);
+                            break;
+                        }
+
                         string? footerRight = totalCardPages > 1
                             ? FormatPageFooterRight(card.FooterRight, cardPageIndex, totalCardPages)
                             : card.FooterRight;
@@ -314,7 +333,7 @@ public sealed class CardRenderer : IPluginImages
         }
     }
 
-    private IReadOnlyList<(float Top, float Bottom)> PlanPictureSlices(
+    private (IReadOnlyList<(float Top, float Bottom)> Ranges, byte[]? CachedSingle) PlanPictureSlices(
         SKPicture    content,
         float        contentHeight,
         DocumentCard card,
@@ -328,7 +347,7 @@ public sealed class CardRenderer : IPluginImages
         {
             singleImage ??= Render(canvas => DocumentRenderer.DrawPage(canvas, content, 0, contentHeight, card.Note, card.FooterRight));
             if (singleImage.Length <= maxPageBytes)
-                return [(0f, contentHeight)];
+                return ([(0f, contentHeight)], singleImage);
         }
 
         float maxContentLogical = card.MaxPageHeight is > 0
@@ -341,7 +360,7 @@ public sealed class CardRenderer : IPluginImages
             targetContentLogical = Math.Min(targetContentLogical, Math.Max(MIN_PAGE_CONTENT_LOGICAL, contentHeight / estimatedPages));
         }
 
-        return ComputeDocumentPageRanges(content, contentHeight, maxContentLogical, targetContentLogical);
+        return (ComputeDocumentPageRanges(content, contentHeight, maxContentLogical, targetContentLogical), null);
     }
 
     private static string FormatPageFooterRight(string? baseFooterRight, int pageIndex, int totalPages)
@@ -362,21 +381,38 @@ public sealed class CardRenderer : IPluginImages
         using SKImage? image = SKImage.FromEncodedData(data);
         if (image is null) return bytes;
 
+        // 含透明通道的位图（如透明底 PNG）转 JPEG 前必须先铺纸白底，避免透明区域压成纯黑。
+        if (image.AlphaType != SKAlphaType.Opaque)
+        {
+            SKImageInfo info = new(image.Width, image.Height, SKColorType.Rgba8888, SKAlphaType.Opaque);
+            using SKSurface surface = SKSurface.Create(info);
+            surface.Canvas.Clear(CardPalette.Paper);
+            surface.Canvas.DrawImage(image, new SKRect(0, 0, image.Width, image.Height), SKSamplingOptions.Default);
+            using SKImage flattened = surface.Snapshot();
+            return EncodeJpegFallback(flattened, bytes, maxPageBytes.Value);
+        }
+
+        return EncodeJpegFallback(image, bytes, maxPageBytes.Value);
+    }
+
+    private static byte[] EncodeJpegFallback(SKImage image, byte[] fallback, int maxBytes)
+    {
         using SKData? highJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_HIGH_QUALITY);
         byte[] highBytes = highJpeg?.ToArray() ?? [];
-        if (highBytes.Length > 0 && highBytes.Length <= maxPageBytes.Value)
+        if (highBytes.Length > 0 && highBytes.Length <= maxBytes)
             return highBytes;
 
         using SKData? medJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_MEDIUM_QUALITY);
         byte[] medBytes = medJpeg?.ToArray() ?? [];
-        return medBytes.Length > 0 ? medBytes : (highBytes.Length > 0 ? highBytes : bytes);
+        return medBytes.Length > 0 ? medBytes : (highBytes.Length > 0 ? highBytes : fallback);
     }
 
     private sealed class PlannedCardSlice
     {
-        public required SKPicture Picture     { get; init; }
-        public required float     SliceTop    { get; init; }
-        public required float     SliceBottom { get; init; }
+        public required SKPicture Picture          { get; init; }
+        public required float     SliceTop         { get; init; }
+        public required float     SliceBottom      { get; init; }
+        public          byte[]?   PreRenderedBytes { get; init; }
     }
 
     private sealed class PlannedStandaloneImage
@@ -419,17 +455,10 @@ public sealed class CardRenderer : IPluginImages
             using SKImage image = surface.Snapshot();
             using SKData data = image.Encode(SKEncodedImageFormat.Png, PNG_QUALITY);
             byte[] pngBytes = data.ToArray();
-            if (maxBytes is null || pngBytes.Length <= maxBytes.Value)
+            if (maxBytes is not > 0 || pngBytes.Length <= maxBytes.Value)
                 return pngBytes;
 
-            using SKData? highJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_HIGH_QUALITY);
-            byte[] highBytes = highJpeg?.ToArray() ?? [];
-            if (highBytes.Length > 0 && highBytes.Length <= maxBytes.Value)
-                return highBytes;
-
-            using SKData? medJpeg = image.Encode(SKEncodedImageFormat.Jpeg, JPEG_MEDIUM_QUALITY);
-            byte[] medBytes = medJpeg?.ToArray() ?? [];
-            return medBytes.Length > 0 ? medBytes : (highBytes.Length > 0 ? highBytes : pngBytes);
+            return EncodeJpegFallback(image, pngBytes, maxBytes.Value);
         }
     }
 
@@ -439,6 +468,9 @@ public sealed class CardRenderer : IPluginImages
         float     maxContentLogical,
         float     targetContentLogical)
     {
+        if (contentHeight <= 0f)
+            return [(0f, 0f)];
+
         List<(float Top, float Bottom)> ranges = [];
         float top = 0f;
         while (top < contentHeight)
@@ -493,10 +525,13 @@ public sealed class CardRenderer : IPluginImages
 
         int minInk = int.MaxValue;
         int minInkRow = windowHeight - 1;
+        ReadOnlySpan<byte> pixels = strip.GetPixelSpan();
+        int rowBytes = strip.RowBytes;
 
         for (int row = 0; row < windowHeight; row++)
         {
-            bool isPaperRow = IsUniformColorRow(strip, row, fullLeft, fullRight, CardPalette.Paper);
+            ReadOnlySpan<byte> rowSpan = pixels.Slice(row * rowBytes, rowBytes);
+            bool isPaperRow = IsUniformColorRow(rowSpan, fullLeft, fullRight, CardPalette.Paper);
             if (isPaperRow)
             {
                 if (paperRunStart < 0) paperRunStart = row;
@@ -507,7 +542,7 @@ public sealed class CardRenderer : IPluginImages
                 paperRunStart = -1;
             }
 
-            int innerInk = CountStripRowInk(strip, row, innerLeft, innerRight);
+            int innerInk = CountStripRowInk(rowSpan, innerLeft, innerRight);
             if (innerInk == 0)
             {
                 if (innerRunStart < 0) innerRunStart = row;
@@ -546,14 +581,14 @@ public sealed class CardRenderer : IPluginImages
         }
     }
 
-    private static bool IsUniformColorRow(SKBitmap strip, int row, int xStart, int xEnd, SKColor expected)
+    private static bool IsUniformColorRow(ReadOnlySpan<byte> rowSpan, int xStart, int xEnd, SKColor expected)
     {
         for (int x = xStart; x < xEnd; x += 2)
         {
-            SKColor pixel = strip.GetPixel(x, row);
-            if (Math.Abs(pixel.Red - expected.Red) > CUT_COLOR_TOLERANCE
-                || Math.Abs(pixel.Green - expected.Green) > CUT_COLOR_TOLERANCE
-                || Math.Abs(pixel.Blue - expected.Blue) > CUT_COLOR_TOLERANCE)
+            int offset = x * 4;
+            if (Math.Abs(rowSpan[offset] - expected.Red) > CUT_COLOR_TOLERANCE
+                || Math.Abs(rowSpan[offset + 1] - expected.Green) > CUT_COLOR_TOLERANCE
+                || Math.Abs(rowSpan[offset + 2] - expected.Blue) > CUT_COLOR_TOLERANCE)
             {
                 return false;
             }
@@ -562,16 +597,19 @@ public sealed class CardRenderer : IPluginImages
         return true;
     }
 
-    private static int CountStripRowInk(SKBitmap strip, int row, int xStart, int xEnd)
+    private static int CountStripRowInk(ReadOnlySpan<byte> rowSpan, int xStart, int xEnd)
     {
-        SKColor baseline = strip.GetPixel(xStart, row);
+        int baseOffset = xStart * 4;
+        byte baseR = rowSpan[baseOffset];
+        byte baseG = rowSpan[baseOffset + 1];
+        byte baseB = rowSpan[baseOffset + 2];
         int ink = 0;
         for (int x = xStart + 2; x < xEnd; x += 2)
         {
-            SKColor pixel = strip.GetPixel(x, row);
-            if (Math.Abs(pixel.Red - baseline.Red) > CUT_COLOR_TOLERANCE
-                || Math.Abs(pixel.Green - baseline.Green) > CUT_COLOR_TOLERANCE
-                || Math.Abs(pixel.Blue - baseline.Blue) > CUT_COLOR_TOLERANCE)
+            int offset = x * 4;
+            if (Math.Abs(rowSpan[offset] - baseR) > CUT_COLOR_TOLERANCE
+                || Math.Abs(rowSpan[offset + 1] - baseG) > CUT_COLOR_TOLERANCE
+                || Math.Abs(rowSpan[offset + 2] - baseB) > CUT_COLOR_TOLERANCE)
             {
                 ink++;
             }

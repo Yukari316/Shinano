@@ -43,7 +43,7 @@ find_staged_nanocell_lib() {
     found_lib=""
     if [ -n "$search_root" ] && [ -d "$search_root" ]; then
         for candidate in "$search_root"/nanocell-ffi-*-"$platform_tag"/lib/"$lib_name"; do
-            if [ -f "$candidate" ]; then
+            if [ -f "$candidate" ] && { [ -z "$found_lib" ] || [ "$candidate" -nt "$found_lib" ]; }; then
                 found_lib="$candidate"
             fi
         done

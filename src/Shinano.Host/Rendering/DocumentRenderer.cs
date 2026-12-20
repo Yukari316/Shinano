@@ -302,6 +302,22 @@ internal sealed class DocumentRenderer : IDisposable
                             {
                                 Bytes = inlineImage.StandaloneBytes
                             });
+                        if (!string.IsNullOrWhiteSpace(inlineImage.Caption))
+                        {
+                            currentItems.Add(
+                                new DocumentParagraphFragment
+                                {
+                                    Segments =
+                                    [
+                                        new RichSpan
+                                        {
+                                            Text  = inlineImage.Caption.Trim(),
+                                            Style = SpanStyle.Secondary
+                                        }
+                                    ]
+                                });
+                        }
+
                         continue;
                     }
 

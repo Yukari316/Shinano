@@ -1,3 +1,5 @@
+using PuppeteerSharp;
+
 namespace Shinano.Framework.Plugins;
 
 /// <summary>
@@ -13,6 +15,12 @@ public interface IPluginBrowser
     /// <exception cref="InvalidOperationException">浏览器无法下载、解析版本或启动；消息为可操作的原因，详情已写入宿主日志。</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken" /> 已取消。</exception>
     Task<IBrowserSession> OpenAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 在宿主专用的轻量离网渲染通道中创建隔离的无痕临时页面执行回调（独立临时目录、阻断外部网络请求、回调结束立即销毁无痕上下文，
+    /// 进程空闲后自动关闭回收），适用于渲染不可信 SVG/HTML 等无需持久登录状态的场景。
+    /// </summary>
+    Task<T> RunOfflineRenderAsync<T>(Func<IPage, Task<T>> action, CancellationToken cancellationToken);
 
     /// <summary>
     /// 删除插件的浏览器用户目录（Cookie、localStorage 等全部浏览器数据），如退出登录后。等待插件当前的会话结束后执行。

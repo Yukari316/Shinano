@@ -45,6 +45,12 @@ public sealed class AgentToolDefinition
     /// </summary>
     public bool IsReadOnly { get; init; } = true;
 
+    /// <summary>
+    /// 可选：覆盖宿主层首次发现时的默认启用状态；为 null 时沿用 <see cref="IsReadOnly" />
+    /// （只读默认启用、有副作用默认停用）。供自带独立面板开关管控的高级内置工具声明为默认随卡片启用。
+    /// </summary>
+    public bool? DefaultHostEnabled { get; init; }
+
     /// <summary>允许调用该工具的会话类型集合（群聊同时涵盖群共享与群内个人上下文，默认群聊与私聊全部启用）。</summary>
     public AgentSessionKind AllowedSessions { get; init; } = AgentSessionKind.All;
 

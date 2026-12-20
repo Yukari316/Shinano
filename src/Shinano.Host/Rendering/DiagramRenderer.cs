@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using PuppeteerSharp;
 using Shinano.Host.Tools;
@@ -65,8 +64,8 @@ internal interface IDiagramRenderer
         CancellationToken                cancellationToken);
 }
 
-/// <summary>SVG 字节识别与基础安全清理辅助。</summary>
-internal static partial class SvgMarkupHelper
+/// <summary>SVG 字节识别辅助（DOM 级安全清理在浏览器端配合严格 CSP 执行）。</summary>
+internal static class SvgMarkupHelper
 {
     private const int MAX_SVG_BYTES     = 2 * 1024 * 1024;
     private const int PROBE_CHAR_WINDOW = 2048;
@@ -124,16 +123,6 @@ internal static partial class SvgMarkupHelper
         return span.IndexOf("</svg>", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
-    /// <summary>剥离原始 SVG 中的 <c>&lt;script&gt;</c> 标签、常见事件属性与 <c>javascript:</c> 链接。</summary>
-    public static string SanitizeSvg(string rawSvg)
-    {
-        string cleaned = ScriptBlockRegex().Replace(rawSvg, string.Empty);
-        cleaned = ScriptSelfClosingRegex().Replace(cleaned, string.Empty);
-        cleaned = InlineEventAttributeRegex().Replace(cleaned, string.Empty);
-        cleaned = JavascriptUriRegex().Replace(cleaned, "href=\"\"");
-        return cleaned;
-    }
-
     private static bool StartsWithSvgOpenTag(ReadOnlySpan<char> span)
     {
         if (span.Length < 5 || !span.StartsWith("<svg", StringComparison.OrdinalIgnoreCase))
@@ -162,18 +151,6 @@ internal static partial class SvgMarkupHelper
 
         return false;
     }
-
-    [GeneratedRegex(@"<script\b[^>]*>[\s\S]*?</script\s*>", RegexOptions.IgnoreCase)]
-    private static partial Regex ScriptBlockRegex();
-
-    [GeneratedRegex(@"<script\b[^>]*/>", RegexOptions.IgnoreCase)]
-    private static partial Regex ScriptSelfClosingRegex();
-
-    [GeneratedRegex(@"\s+on[a-z]+\s*=\s*(?:""[^""]*""|'[^']*'|[^\s>]+)", RegexOptions.IgnoreCase)]
-    private static partial Regex InlineEventAttributeRegex();
-
-    [GeneratedRegex(@"(?:xlink:)?href\s*=\s*(?:""\s*javascript:[^""]*""|'\s*javascript:[^']*')", RegexOptions.IgnoreCase)]
-    private static partial Regex JavascriptUriRegex();
 }
 
 /// <summary>
@@ -391,6 +368,41 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
                 return { ok: false, error: '根节点不是 svg' };
               }
 
+              const blockedTags = new Set([
+                'script', 'iframe', 'frame', 'frameset', 'object', 'embed',
+                'applet', 'base', 'meta', 'link', 'form', 'input', 'audio', 'video', 'source'
+              ]);
+              const urlAttrs = new Set(['href', 'xlink:href', 'src', 'srcdoc', 'action', 'formaction']);
+
+              const sanitizeDom = (el) => {
+                const descendants = Array.from(el.querySelectorAll('*'));
+                for (const node of descendants) {
+                  const tag = (node.localName || node.tagName || '').toLowerCase();
+                  if (blockedTags.has(tag)) {
+                    node.remove();
+                  }
+                }
+                const remaining = [el, ...Array.from(el.querySelectorAll('*'))];
+                for (const node of remaining) {
+                  for (const attr of Array.from(node.attributes || [])) {
+                    const name = (attr.name || '').toLowerCase();
+                    const local = (attr.localName || '').toLowerCase();
+                    if (name.startsWith('on') || local.startsWith('on')) {
+                      node.removeAttributeNode(attr);
+                      continue;
+                    }
+                    if (urlAttrs.has(name) || urlAttrs.has(local)) {
+                      const val = (attr.value || '').trim().toLowerCase();
+                      if (name === 'srcdoc' || local === 'srcdoc'
+                          || (val.length > 0 && !val.startsWith('#') && !val.startsWith('data:image/'))) {
+                        node.removeAttributeNode(attr);
+                      }
+                    }
+                  }
+                }
+              };
+
+              sanitizeDom(root);
               svgEl = document.importNode(root, true);
               svgEl.style.display = 'block';
               card.appendChild(svgEl);
@@ -400,6 +412,10 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
               const attrH = parseLength(svgEl.getAttribute('height'));
               let naturalW = attrW;
               let naturalH = attrH;
+
+              if (!vb && attrW && attrH) {
+                svgEl.setAttribute('viewBox', `0 0 ${attrW} ${attrH}`);
+              }
 
               if (naturalW && !naturalH && vb) {
                 naturalH = naturalW * (vb.h / vb.w);
@@ -429,6 +445,8 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
               }
 
               const clamped = clampSize(naturalW, naturalH);
+              svgEl.removeAttribute('width');
+              svgEl.removeAttribute('height');
               svgEl.style.maxWidth = 'none';
               svgEl.style.width = clamped.w + 'px';
               svgEl.style.height = clamped.h + 'px';
@@ -585,9 +603,6 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 DiagramRenderItem item = items[index];
-                string preparedSource = item.Kind == DiagramSourceKind.Svg
-                    ? SvgMarkupHelper.SanitizeSvg(item.Source)
-                    : item.Source;
 
                 JsonElement outcome = await page.EvaluateFunctionAsync<JsonElement>(
                     RENDER_ITEM_SCRIPT,
@@ -595,7 +610,7 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
                     {
                         seq               = index + 1,
                         kind              = item.Kind == DiagramSourceKind.Mermaid ? "mermaid" : "svg",
-                        source            = preparedSource,
+                        source            = item.Source,
                         suggestedMaxWidth = Math.Clamp(item.MaxWidthPx, 240, MAX_CSS_WIDTH),
                         maxCssWidth       = MAX_CSS_WIDTH,
                         maxCssHeight      = MAX_CSS_HEIGHT,
@@ -718,7 +733,7 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
                 }
             }
 
-            if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            if (url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase)
                 || url.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
             {
                 await args.Request.ContinueAsync();
@@ -749,11 +764,16 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
     private byte[]? ReadCachedFile(string path) =>
         _resourceCache.GetOrAdd(path, static filePath => File.Exists(filePath) ? File.ReadAllBytes(filePath) : null);
 
-    private static string BuildShellHtml(bool includeMermaid)
+    internal static string BuildShellHtml(bool includeMermaid)
     {
         string scriptTag = includeMermaid
             ? $"<script src=\"{MERMAID_SCRIPT_URL}\"></script>"
             : string.Empty;
+        string scriptSrcPolicy = includeMermaid ? MERMAID_SCRIPT_URL : "'none'";
+        string csp =
+            $"default-src 'none'; script-src {scriptSrcPolicy}; style-src 'unsafe-inline'; "
+            + $"font-src {FONTS_URL_PREFIX}; img-src data:; connect-src 'none'; "
+            + "frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'";
         return string.Create(
             CultureInfo.InvariantCulture,
             $$"""
@@ -761,6 +781,7 @@ internal sealed class BrowserDiagramRenderer : IDiagramRenderer
               <html lang="zh-CN">
               <head>
                 <meta charset="utf-8" />
+                <meta http-equiv="Content-Security-Policy" content="{{csp}}" />
                 <style>
                   @font-face {
                     font-family: 'Noto Sans SC';

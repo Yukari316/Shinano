@@ -124,6 +124,69 @@ public sealed class BrowserServiceTests
         Assert.False(browser.IsRenderBrowserAlive);
     }
 
+    [Fact]
+    public async Task BrowserDiagramRenderer_BlocksSvgScriptAndScalesOversizedSvgWithoutViewBox_AndRecoversOnCancel()
+    {
+        TestEnvironment.RequireBrowser();
+        // SAFE: RequireBrowser 在未设置时已跳过测试。
+        await using BrowserService browser = new(
+            new BrowserOptions(),
+            TestEnvironment.BrowserDirectory!,
+            TimeProvider.System,
+            NullLogger<BrowserService>.Instance,
+            renderIdleDelay: TimeSpan.FromSeconds(5));
+
+        BrowserDiagramRenderer diagramRenderer = new(browser, AppContext.BaseDirectory, NullLogger<BrowserDiagramRenderer>.Instance);
+
+        // 1. 构造含 <script>、事件处理器与未声明 viewBox 的超宽 SVG（2000x400），验证脚本被彻底剥离/CSP 拦截且完整缩放不裁切。
+        IReadOnlyDictionary<string, DiagramRenderResult> batch = await diagramRenderer.RenderBatchAsync(
+            [
+                new DiagramRenderItem
+                {
+                    Id         = "xss-svg",
+                    Kind       = DiagramSourceKind.Svg,
+                    Source     = """
+                        <svg width="2000" height="400" xmlns="http://www.w3.org/2000/svg" onload="document.body.innerHTML='XSS'">
+                          <script>document.body.innerHTML='XSS';</script>
+                          <rect x="0" y="0" width="2000" height="400" fill="#191919"/>
+                          <rect x="1900" y="0" width="100" height="400" fill="#FFFA00"/>
+                        </svg>
+                        """,
+                    MaxWidthPx = 500
+                }
+            ],
+            deviceScale: 1.0f,
+            TestContext.Current.CancellationToken);
+
+        DiagramRenderResult svgRes = batch["xss-svg"];
+        Assert.Null(svgRes.Error);
+        Assert.NotNull(svgRes.PngBytes);
+        using SKBitmap bmp = SKBitmap.Decode(svgRes.PngBytes);
+        // 超宽 SVG（2000px）被约束到 MAX_CSS_WIDTH=1600（加左右留白，按最小 dpr=2.0 输出约 3256px），未按原 2000px×2 溢出。
+        Assert.InRange(bmp.Width, 3000, 3300);
+        // 若脚本/onload 执行则会覆盖 body 文本导致背景色与色块消失；若未补全 viewBox 则 x=1900..2000 信号黄条会被裁切。
+        Assert.True(HasPixelCloseTo(bmp, CardPalette.Ink));
+        Assert.True(HasPixelCloseTo(bmp, CardPalette.Signal));
+
+        // 2. 渲染任务中途取消后自动重启离网渲染浏览器，后续渲染恢复正常。
+        using CancellationTokenSource cancelCts = new();
+        Task hangingTask = browser.RunRenderPageAsync(
+            async page =>
+            {
+                await page.EvaluateFunctionAsync("() => new Promise(() => {})");
+                return 0;
+            },
+            cancelCts.Token);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        cancelCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hangingTask);
+
+        int recovered = await browser.RunRenderPageAsync(
+            page => page.EvaluateExpressionAsync<int>("1 + 1"),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(2, recovered);
+    }
+
     private static bool HasPixelCloseTo(SKBitmap bitmap, SKColor expected)
     {
         for (int y = 0; y < bitmap.Height; y += 3)
