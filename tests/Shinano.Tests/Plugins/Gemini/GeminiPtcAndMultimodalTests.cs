@@ -1,20 +1,25 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Shinano.Framework.Plugins;
+using Shinano.Framework.Rendering;
+using Shinano.Plugin.Gemini;
 using Shinano.Plugin.Gemini.Api;
 using Shinano.Plugin.Gemini.Chat;
 using Shinano.Plugin.Gemini.Media;
 using Shinano.Plugin.Gemini.Persistence;
 using Shinano.Plugin.Gemini.Sandbox;
 using SilkCodec.NET;
+using Sora.Core.Enums;
 using Sora.Core.Types;
 using Sora.Entities.Interfaces;
+using Sora.Entities.Message;
 
 namespace Shinano.Tests.Plugins.Gemini;
 
@@ -78,6 +83,90 @@ public sealed class GeminiPtcAndMultimodalTests
 
         byte[] zip = [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00];
         Assert.Null(GeminiSilkDecoder.TryNormalizeNativeMedia(zip, "application/zip", "archive.zip"));
+    }
+
+    [Fact]
+    public void SilkDecoder_RejectsOversizedFrameBombAndClassifiesUtf16M4aHeic()
+    {
+        // 构造超过 15,000 帧的畸形 SILK 压缩炸弹载荷，必须在调用解码器前被直接拒绝。
+        const int BOMB_FRAMES = 15_001;
+        using MemoryStream bomb = new();
+        bomb.Write("#!SILK_V3"u8);
+        for (int i = 0; i < BOMB_FRAMES; i++)
+        {
+            bomb.WriteByte(0x01);
+            bomb.WriteByte(0x00);
+            bomb.WriteByte(0xAA);
+        }
+        bomb.WriteByte(0xFF);
+        bomb.WriteByte(0xFF);
+        byte[] bombBytes = bomb.ToArray();
+        Assert.True(GeminiSilkDecoder.IsSilkAudio(bombBytes));
+        Assert.Null(GeminiSilkDecoder.NormalizeIncomingAudio(bombBytes, "audio/silk", "bomb.silk"));
+
+        // UTF-16 LE BOM (FF FE) 的纯文本文件绝不能被误判为 MP3 原始帧。
+        byte[] utf16Text = [0xFF, 0xFE, 0x48, 0x00, 0x69, 0x00];
+        Assert.Null(GeminiSilkDecoder.TryNormalizeNativeMedia(utf16Text, null, "notes.txt"));
+        Assert.Null(GeminiSilkDecoder.TryNormalizeNativeMedia(utf16Text, null, null));
+
+        // M4A 音频容器（ftypM4A ）应判为 Audio（audio/mp4），而非 Video。
+        byte[] m4a = [0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'M', (byte)'4', (byte)'A', (byte)' '];
+        GeminiMediaPart? m4aPart = GeminiSilkDecoder.TryNormalizeNativeMedia(m4a, null, "voice.m4a");
+        Assert.NotNull(m4aPart);
+        Assert.Equal(GeminiMediaKind.Audio, m4aPart.Kind);
+        Assert.Equal("audio/mp4", m4aPart.MediaType);
+
+        // HEIC 图片容器（ftypheic）绝不能因通用 ftyp 兜底被误判为 video/mp4。
+        byte[] heic = [0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'h', (byte)'e', (byte)'i', (byte)'c'];
+        Assert.Null(GeminiSilkDecoder.TryNormalizeNativeMedia(heic, null, "photo.heic"));
+    }
+
+    [Fact]
+    public async Task FilesClient_NormalizesTrailingV1BetaAndRejectsInvalidProxy()
+    {
+        List<string> paths = [];
+        using StubHttpMessageHandler handler = new(request =>
+        {
+            paths.Add(request.RequestUri?.AbsolutePath ?? string.Empty);
+            if (request.RequestUri?.AbsolutePath == "/upload/v1beta/files")
+            {
+                HttpResponseMessage startResp = new(HttpStatusCode.OK);
+                startResp.Headers.TryAddWithoutValidation("X-Goog-Upload-URL", "https://example.test/upload/session/norm");
+                return Task.FromResult(startResp);
+            }
+
+            if (request.RequestUri?.AbsolutePath == "/upload/session/norm")
+            {
+                return Task.FromResult(JsonResponse(
+                    """{"file":{"name":"files/norm1","uri":"https://example.test/v1beta/files/norm1","state":"ACTIVE"}}"""));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using GeminiFilesClient filesClient = new(
+            NullLogger<GeminiFilesClient>.Instance,
+            TimeProvider.System,
+            _ => handler,
+            (_, _) => Task.CompletedTask);
+
+        GeminiSessionKey key = GeminiSessionKey.Normalize(GeminiSessionKind.Private, default, USER_A);
+        GeminiMediaPart? uploaded = await filesClient.UploadOrFallbackAsync(
+            key,
+            "https://example.test/v1beta/",
+            string.Empty,
+            "test-key",
+            new GeminiMediaPart { Kind = GeminiMediaKind.Image, MediaType = "image/png", Data = [0x89, 0x50, 0x4E, 0x47] },
+            TestContext.Current.CancellationToken);
+
+        Assert.NotNull(uploaded);
+        Assert.Equal("https://example.test/v1beta/files/norm1", uploaded.FileUri);
+        Assert.Contains("/upload/v1beta/files", paths);
+        Assert.DoesNotContain(paths, p => p.Contains("/v1beta/upload/", StringComparison.Ordinal));
+
+        // 非法代理地址必须显式抛错，禁止静默直连绕过代理策略。
+        Assert.Throws<GeminiApiException>(() => GeminiHttpHelpers.CreateProxyHandler("not-a-valid-proxy", "test"));
+        Assert.Throws<GeminiApiException>(() => GeminiHttpHelpers.CreateProxyHandler("ftp://proxy.example.invalid:21", "test"));
     }
 
     [Fact]
@@ -264,6 +353,13 @@ public sealed class GeminiPtcAndMultimodalTests
         // 3. 手动 Clear 触发销毁
         store.Clear(GeminiSessionKind.GroupPersonal, GROUP_A, USER_B);
         Assert.Equal(3, disposed.Count);
+
+        // 4. 进行中的轮次遭遇中途 #新对话 后，CommitTurn 版本不匹配时同样移除并触发销毁事件，防止中途创建的沙箱/远端文件泄漏。
+        Assert.True(store.TryBeginTurn(GeminiSessionKind.Private, default, USER_B, maxTurns: 5, TimeSpan.FromMinutes(10), out GeminiTurnLease midLease));
+        store.Clear(GeminiSessionKind.Private, default, USER_B);
+        Assert.Equal(4, disposed.Count);
+        store.CommitTurn(midLease, "stale-inter");
+        Assert.Equal(5, disposed.Count);
     }
 
     [Fact]
@@ -490,6 +586,346 @@ public sealed class GeminiPtcAndMultimodalTests
     }
 
     [Fact]
+    public async Task MediaTools_AuthorizesReplyNestedAndTurnHistoryMedia_AndBlocksOtherUsersPersonalTrigger()
+    {
+        const long BOT_ID = 900001;
+        byte[] validPng = CreateTinyPng(seed: 1);
+        ScopedFakeChatArchive archive = new();
+        // 1. 嵌套在 reply.s 里的归档图片 media:910
+        archive.AddGroupMessage(GROUP_A, 4001, USER_A, """[{"t":"reply","mid":4000,"s":[{"t":"img","m":910}]},{"t":"text","v":"看看这张图"}]""");
+        archive.AddMedia(910, "image/png", validPng);
+        // 2. 其他用户（USER_B）在同群发起的 @Bot #... 个人会话触发消息中的私密图片 media:911
+        archive.AddGroupMessage(
+            GROUP_A,
+            4002,
+            USER_B,
+            $$"""[{"t":"at","u":{{BOT_ID}}},{"t":"text","v":" #悄悄问一下"},{"t":"img","m":911}]""");
+        archive.AddMedia(911, "image/png", validPng);
+        // 3. 超过近期归档窗口、但通过本轮自动历史已注册到 TurnHistoryTracker 的 media:912
+        archive.AddMedia(912, "application/pdf", "%PDF-1.7\n"u8.ToArray());
+
+        GeminiTurnHistoryTracker tracker = new();
+        using NanocellSessionManager dummySandbox = new(
+            new GeminiSandboxSettingsRecord { Enabled = false },
+            new GeminiStagedMediaTools(tools: null, browser: null, NullLogger<GeminiStagedMediaTools>.Instance),
+            NullLogger<NanocellSessionManager>.Instance);
+
+        using GeminiMediaTools tools = new(
+            archive,
+            new NullBotAccessor(),
+            dummySandbox,
+            outboundSettings: null,
+            NullLogger<GeminiMediaTools>.Instance,
+            turnTracker: tracker,
+            config: new FixedPluginConfig<GeminiConfig>(new GeminiConfig { TriggerPrefix = "#" }));
+
+        PluginChatMessage autoMsg = new()
+        {
+            RowId          = 99,
+            ConversationId = GROUP_A,
+            MessageId      = 3999,
+            SenderId       = USER_A,
+            SentAt         = DateTimeOffset.UtcNow.AddDays(-30),
+            SegmentsJson   = """[{"t":"file","n":"old.pdf","z":9,"m":912}]"""
+        };
+        using IDisposable turnScope = tracker.BeginTurn("turn-nested", null, [], new Dictionary<long, string>(), [autoMsg]);
+
+        AgentToolInvocationContext ctxA = new()
+        {
+            SessionKind = AgentSessionKind.Group,
+            GroupId     = GROUP_A,
+            SenderId    = USER_A,
+            TurnId      = "turn-nested"
+        };
+
+        // reply.s 嵌套媒体归属校验通过
+        using JsonDocument reqReply = JsonDocument.Parse("""{"media_id":910,"target":"model"}""");
+        AgentToolResult resReply = await tools.ExecuteFetchChatMediaAsync(ctxA, reqReply.RootElement, TestContext.Current.CancellationToken);
+        Assert.False(resReply.IsError, resReply.Text);
+        Assert.Single(resReply.Media);
+
+        // 本轮历史已曝光的早期 media:912 无需全表扫描直接放行
+        using JsonDocument reqTracked = JsonDocument.Parse("""{"media_id":912,"target":"model"}""");
+        AgentToolResult resTracked = await tools.ExecuteFetchChatMediaAsync(ctxA, reqTracked.RootElement, TestContext.Current.CancellationToken);
+        Assert.False(resTracked.IsError, resTracked.Text);
+        Assert.Single(resTracked.Media);
+
+        // USER_A 试图拉取 USER_B 在同群 @Bot #... 个人触发消息里的 media:911 -> 必须拒绝！
+        using JsonDocument reqPersonalLeak = JsonDocument.Parse("""{"media_id":911,"target":"model"}""");
+        AgentToolResult resBlocked = await tools.ExecuteFetchChatMediaAsync(ctxA, reqPersonalLeak.RootElement, TestContext.Current.CancellationToken);
+        Assert.True(resBlocked.IsError);
+        Assert.Contains("拒绝跨会话访问", resBlocked.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OutboundSender_RejectsEndedTurnRollsBackQuotaAndReportsPartialDelivery()
+    {
+        IBotApi api = ScriptedOutboundBotApi.Create([true, false, true]);
+        using NanocellSessionManager dummySandbox = new(
+            new GeminiSandboxSettingsRecord { Enabled = false },
+            new GeminiStagedMediaTools(tools: null, browser: null, NullLogger<GeminiStagedMediaTools>.Instance),
+            NullLogger<NanocellSessionManager>.Instance);
+
+        GeminiOutboundSender sender = new(
+            new ApiBotAccessor(api),
+            new DummyPluginImages(),
+            artifactsBucket: null,
+            dummySandbox,
+            settingsStore: null,
+            TimeProvider.System,
+            NullLogger<GeminiOutboundSender>.Instance);
+
+        AgentToolInvocationContext ctx = new()
+        {
+            SessionKind = AgentSessionKind.Group,
+            GroupId     = GROUP_A,
+            SenderId    = USER_A,
+            TurnId      = "turn-ended"
+        };
+
+        // 未登记或已结束的 TurnId 必须被直接拒绝，避免迟到调用泄漏字典条目或发到过期轮次。
+        using JsonDocument oneText = JsonDocument.Parse("""{"items":[{"type":"text","text":"hello"}]}""");
+        AgentToolResult late = await sender.ExecuteAsync(ctx, oneText.RootElement, TestContext.Current.CancellationToken);
+        Assert.True(late.IsError);
+        Assert.Contains("已结束", late.Text, StringComparison.Ordinal);
+
+        // 部分发送失败：第 1 条成功、第 2 条失败，必须告知前 1 项已发出并回滚第 2 条的配额。
+        using TurnOutboundScope scope = sender.BeginTurn("turn-active");
+        AgentToolInvocationContext activeCtx = new()
+        {
+            SessionKind = AgentSessionKind.Group,
+            GroupId     = GROUP_A,
+            SenderId    = USER_A,
+            TurnId      = "turn-active"
+        };
+        using JsonDocument twoItems = JsonDocument.Parse(
+            """{"items":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}""");
+        AgentToolResult partial = await sender.ExecuteAsync(activeCtx, twoItems.RootElement, TestContext.Current.CancellationToken);
+        Assert.True(partial.IsError);
+        Assert.Contains("前 1 项已成功发出", partial.Text, StringComparison.Ordinal);
+        Assert.Equal(1, scope.State.DeliveredCount);
+
+        // 失败项的配额已回滚，后续继续发送第 3 项应成功且总投递计数为 2。
+        AgentToolResult retryOk = await sender.ExecuteAsync(activeCtx, oneText.RootElement, TestContext.Current.CancellationToken);
+        Assert.False(retryOk.IsError, retryOk.Text);
+        Assert.Equal(2, scope.State.DeliveredCount);
+
+        // 文件名清洗剥离路径穿越与控制字符。
+        string safe = GeminiHttpHelpers.SanitizeFileName("../../evil\r\nname?.pdf", fallback: "artifact.bin");
+        Assert.DoesNotContain("..", safe, StringComparison.Ordinal);
+        Assert.DoesNotContain('/', safe);
+        Assert.DoesNotContain('\r', safe);
+        Assert.EndsWith(".pdf", safe, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SpeechClient_ChecksSandboxBeforeCallingHttpEndpoint()
+    {
+        int httpCalls = 0;
+        using StubHttpMessageHandler handler = new(_ =>
+        {
+            httpCalls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        using NanocellSessionManager disabledSandbox = new(
+            new GeminiSandboxSettingsRecord { Enabled = false },
+            new GeminiStagedMediaTools(tools: null, browser: null, NullLogger<GeminiStagedMediaTools>.Instance),
+            NullLogger<NanocellSessionManager>.Instance);
+
+        using GeminiSpeechClient client = new(
+            settingsStore: null,
+            disabledSandbox,
+            TimeProvider.System,
+            NullLogger<GeminiSpeechClient>.Instance,
+            handler);
+
+        AgentToolDefinition synthDef = client.CreateDefinitions().Single(d => d.Name == GeminiSpeechClient.TOOL_TTS_SYNTHESIZE);
+        using JsonDocument args = JsonDocument.Parse("""{"text":"测试跳过合成"}""");
+        AgentToolResult res = await synthDef.ExecuteAsync(
+            new AgentToolInvocationContext { SessionKind = AgentSessionKind.Private, SenderId = USER_A, TurnId = "t-tts" },
+            args.RootElement,
+            TestContext.Current.CancellationToken);
+
+        Assert.True(res.IsError);
+        Assert.Equal(0, httpCalls);
+    }
+
+    [Fact]
+    public async Task ToolExecutor_PreservesImageOrderAcrossFilesApiAndInlineFallback()
+    {
+        int uploadCall = 0;
+        using StubHttpMessageHandler filesHandler = new(request =>
+        {
+            if (request.RequestUri?.AbsolutePath == "/upload/v1beta/files")
+            {
+                uploadCall++;
+                // 第 2 张图片故意失败，验证回退内联后仍严格保持 [图1(uri), 图2(inline), 图3(uri)] 顺序。
+                if (uploadCall == 2)
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+
+                HttpResponseMessage startResp = new(HttpStatusCode.OK);
+                startResp.Headers.TryAddWithoutValidation("X-Goog-Upload-URL", $"https://example.test/upload/s/{uploadCall}");
+                return Task.FromResult(startResp);
+            }
+
+            if (request.RequestUri?.AbsolutePath.StartsWith("/upload/s/", StringComparison.Ordinal) == true)
+            {
+                string id = request.RequestUri.AbsolutePath["/upload/s/".Length..];
+                return Task.FromResult(JsonResponse(
+                    $$$"""{"file":{"name":"files/img{{{id}}}","uri":"https://example.test/v1beta/files/img{{{id}}}","state":"ACTIVE"}}"""));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        string? secondCreateBody = null;
+        int createCall = 0;
+        using StubHttpMessageHandler apiHandler = new(async request =>
+        {
+            if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/v1beta/interactions")
+            {
+                createCall++;
+                string body = await request.Content!.ReadAsStringAsync(); // SAFE: POST 请求体非空。
+                if (createCall == 1)
+                    return JsonResponse("""{"id":"int-1","status":"in_progress"}""");
+
+                secondCreateBody = body;
+                return JsonResponse("""{"id":"int-2","status":"in_progress"}""");
+            }
+
+            if (request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath == "/v1beta/interactions/int-1")
+            {
+                return JsonResponse(
+                    """
+                    {
+                      "id": "int-1",
+                      "status": "requires_action",
+                      "steps": [
+                        { "type": "function_call", "id": "call-1", "name": "multi_img", "arguments": {} }
+                      ]
+                    }
+                    """);
+            }
+
+            if (request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath == "/v1beta/interactions/int-2")
+            {
+                return JsonResponse(
+                    """
+                    {
+                      "id": "int-2",
+                      "status": "completed",
+                      "steps": [
+                        { "type": "model_output", "content": [{ "type": "text", "text": "done" }] }
+                      ]
+                    }
+                    """);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using GeminiFilesClient filesClient = new(
+            NullLogger<GeminiFilesClient>.Instance,
+            TimeProvider.System,
+            _ => filesHandler,
+            (_, _) => Task.CompletedTask);
+
+        using GeminiApiClient apiClient = new(
+            NullLogger<GeminiApiClient>.Instance,
+            TimeProvider.System,
+            _ => apiHandler,
+            (_, _) => Task.CompletedTask);
+
+        GeminiToolExecutor executor = new(apiClient, TimeProvider.System, NullLogger<GeminiToolExecutor>.Instance, filesClient);
+
+        RegisteredAgentTool tool = new()
+        {
+            PluginId      = "test",
+            PluginName    = "Test",
+            Version       = "1.0.0",
+            PluginEnabled = true,
+            HostEnabled   = true,
+            Definition = new AgentToolDefinition
+            {
+                Name             = "multi_img",
+                DisplayName      = "多图",
+                Description      = "返回 3 张不同内容图片",
+                ParametersSchema = new JsonObject { ["type"] = "object" },
+                IsReadOnly       = true,
+                ExecuteAsync     = (_, _, _) => Task.FromResult(
+                    new AgentToolResult
+                    {
+                        Text = "3 images",
+                        Images =
+                        [
+                            new AgentToolImage { MediaType = "image/png", Data = CreateTinyPng(seed: 10) },
+                            new AgentToolImage { MediaType = "image/png", Data = CreateTinyPng(seed: 20) },
+                            new AgentToolImage { MediaType = "image/png", Data = CreateTinyPng(seed: 30) }
+                        ]
+                    })
+            }
+        };
+
+        GeminiTurnExecutionResult turnResult = await executor.ExecuteAsync(
+            new GeminiGenerateRequest
+            {
+                BaseUrl        = "https://example.test",
+                ApiKey         = "k",
+                Model          = "gemini-4-hydrogen",
+                Prompt         = "看图",
+                TimeoutSeconds = 30
+            },
+            [tool],
+            new AgentToolInvocationContext { SessionKind = AgentSessionKind.Private, SenderId = USER_A, TurnId = "t-order" },
+            maxToolSteps: 3,
+            TestContext.Current.CancellationToken,
+            sessionKey: GeminiSessionKey.Normalize(GeminiSessionKind.Private, default, USER_A));
+
+        Assert.Equal("done", turnResult.Response.AnswerText);
+        Assert.NotNull(secondCreateBody);
+
+        using JsonDocument doc = JsonDocument.Parse(secondCreateBody);
+        JsonElement resultArr = doc.RootElement.GetProperty("input")[0].GetProperty("result");
+        // result = [text, img1(uri), img2(inline data), img3(uri)]
+        Assert.Equal(4, resultArr.GetArrayLength());
+        Assert.Equal("text", resultArr[0].GetProperty("type").GetString());
+        Assert.Equal("https://example.test/v1beta/files/img1", resultArr[1].GetProperty("uri").GetString());
+        Assert.False(resultArr[2].TryGetProperty("uri", out _));
+        Assert.True(resultArr[2].TryGetProperty("data", out _));
+        Assert.Equal("https://example.test/v1beta/files/img3", resultArr[3].GetProperty("uri").GetString());
+    }
+
+    [Fact]
+    public async Task StagedMediaTools_RejectsOversizedRenderInput()
+    {
+        string stageDir = Directory.CreateTempSubdirectory("shinano-stage-test-").FullName;
+        try
+        {
+            string bigPath = Path.Combine(stageDir, "huge.svg");
+            await File.WriteAllBytesAsync(bigPath, new byte[(2 * 1024 * 1024) + 128], TestContext.Current.CancellationToken);
+
+            GeminiStagedMediaTools staged = new(tools: null, browser: new ThrowingBrowser(), NullLogger<GeminiStagedMediaTools>.Instance);
+            using JsonDocument args = JsonDocument.Parse(JsonSerializer.Serialize(new { inputPath = bigPath, outputDir = stageDir }));
+            NanocellHostToolReply reply = await staged.ExecuteAsync(
+                new NanocellStagedInvocation
+                {
+                    Tool       = GeminiStagedMediaTools.TOOL_RENDER_SVG_OR_HTML,
+                    StagingDir = stageDir,
+                    StagedArgs = args.RootElement
+                },
+                TestContext.Current.CancellationToken);
+
+            Assert.NotNull(reply.Error);
+            Assert.Contains("超过上限", reply.Error, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(stageDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task NanocellFfi_PInvokeExecutesTsPythonBashPtcAndNetworkPolicyEndToEnd()
     {
         string? libPath = NanocellNative.DiscoverLibraryPath(null);
@@ -542,6 +978,25 @@ public sealed class GeminiPtcAndMultimodalTests
             }
         };
 
+        RegisteredAgentTool failEmptyTool = new()
+        {
+            PluginId      = "test",
+            PluginName    = "Test",
+            Version       = "1.0.0",
+            PluginEnabled = true,
+            HostEnabled   = true,
+            Definition = new AgentToolDefinition
+            {
+                Name             = "fail_empty",
+                DisplayName      = "空错误",
+                Description      = "Return failure with empty text",
+                ParametersSchema = new JsonObject { ["type"] = "object" },
+                IsReadOnly       = true,
+                AllowedSessions  = AgentSessionKind.Group | AgentSessionKind.Private,
+                ExecuteAsync     = (_, _, _) => Task.FromResult(AgentToolResult.Failure(string.Empty))
+            }
+        };
+
         GeminiSessionKey key = GeminiSessionKey.Normalize(GeminiSessionKind.GroupPersonal, GROUP_A, USER_A);
         AgentToolInvocationContext invCtx = new()
         {
@@ -553,7 +1008,7 @@ public sealed class GeminiPtcAndMultimodalTests
 
         ManagedSandboxSession session = manager.GetOrCreateSession(
             key,
-            [echoTool],
+            [echoTool, failEmptyTool],
             [
                 new GeminiIncomingAttachment
                 {
@@ -583,7 +1038,8 @@ public sealed class GeminiPtcAndMultimodalTests
         GC.WaitForPendingFinalizers();
         GC.Collect();
 
-        // 3. TypeScript (L1 QuickJS-NG + Oxc) 读取 /inbox 并调用 C# PTC 工具写回 /work
+        // 3. TypeScript (L1 QuickJS-NG + Oxc) 读取 /inbox 并调用 C# PTC 工具写回 /work；
+        // 同时验证空错误信息失败结果必须以 ok: false 返回（不静默变成功）。
         NanocellExecResult tsRes = await session.ExecAsync(
             new NanocellExecRequest
             {
@@ -592,6 +1048,8 @@ public sealed class GeminiPtcAndMultimodalTests
                     const inbox: string = fs.readFile('/inbox/hello.txt');
                     const r = await ptc.echo_double({ x: 21 });
                     if (!r.ok) throw new Error(r.error);
+                    const failRes = await ptc.fail_empty({});
+                    if (failRes.ok) throw new Error('fail_empty should return ok:false');
                     fs.writeFile('/work/out.txt', `${inbox}:${r.data.doubled}`);
                     return r.data.doubled;
                 """
@@ -601,6 +1059,30 @@ public sealed class GeminiPtcAndMultimodalTests
         Assert.Equal(0, tsRes.ExitCode);
         Assert.Equal("42", tsRes.ValueJson);
         Assert.Equal("from-inbox:42", Encoding.UTF8.GetString(session.ReadFile("/work/out.txt")));
+
+        // 3.5 第 2 轮同名附件必须覆盖 /inbox/hello.txt，而不是沿用第 1 轮旧内容。
+        AgentToolInvocationContext invCtxTurn2 = new()
+        {
+            SessionKind = AgentSessionKind.Group,
+            GroupId     = GROUP_A,
+            SenderId    = USER_A,
+            TurnId      = "turn-ffi-2"
+        };
+        ManagedSandboxSession sameSession = manager.GetOrCreateSession(
+            key,
+            [echoTool, failEmptyTool],
+            [
+                new GeminiIncomingAttachment
+                {
+                    FileName      = "hello.txt",
+                    MediaType     = "text/plain",
+                    RawBytes      = "from-turn-2"u8.ToArray(),
+                    IsNativeMedia = false
+                }
+            ],
+            invCtxTurn2);
+        Assert.Same(session, sameSession);
+        Assert.Equal("from-turn-2", Encoding.UTF8.GetString(session.ReadFile("/inbox/hello.txt")));
 
         // 4. Python 3 (L1 Monty) 直接 await echo_double(x=15) 并读取上一步产物
         NanocellExecResult pyRes = await session.ExecAsync(
@@ -674,6 +1156,77 @@ public sealed class GeminiPtcAndMultimodalTests
 
         manager.DestroySession(key);
         Assert.Equal(0, manager.ActiveSessionCount);
+
+        // 幂等重复 Dispose 不抛异常。
+        session.Dispose();
+        session.Dispose();
+    }
+
+    private sealed class FixedPluginConfig<T> : IPluginConfig<T> where T : class
+    {
+        public FixedPluginConfig(T value) => Value = value;
+        public T Value { get; }
+    }
+
+    private sealed class ApiBotAccessor : IBotAccessor
+    {
+        public ApiBotAccessor(IBotApi api) => Api = api;
+        public IBotApi? Api { get; }
+        public long SelfId => 900001;
+        public IReadOnlyList<long> SuperUsers { get; } = [];
+        public Task<MilkyCallResult> CallMilkyAsync(string action, JsonObject parameters, CancellationToken cancellationToken) =>
+            Task.FromResult(new MilkyCallResult { StatusCode = 503, Body = "{}" });
+    }
+
+    private sealed class DummyPluginImages : IPluginImages
+    {
+        public byte[] RenderNotice(NoticeCard card) => throw new NotSupportedException();
+        public byte[] RenderList(ListCard card) => throw new NotSupportedException();
+        public byte[] RenderRanking(RankingCard card) => throw new NotSupportedException();
+        public byte[] RenderInfo(InfoCard card) => throw new NotSupportedException();
+        public byte[] RenderStatus(StatusCard card) => throw new NotSupportedException();
+        public byte[] RenderDocument(DocumentCard card) => throw new NotSupportedException();
+        public Task<RenderedDocument> RenderDocumentAsync(DocumentCard card, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public byte[] RenderFramed(FramedCard card) => throw new NotSupportedException();
+    }
+
+    private sealed class ThrowingBrowser : IPluginBrowser
+    {
+        public Task<IBrowserSession> OpenAsync(CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("不应在体积校验前启动浏览器");
+
+        public Task<T> RunOfflineRenderAsync<T>(Func<PuppeteerSharp.IPage, Task<T>> action, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("不应在体积校验前启动浏览器");
+
+        public Task ClearProfileAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    public class ScriptedOutboundBotApi : DispatchProxy
+    {
+        private Queue<bool> _results = new();
+
+        public static IBotApi Create(IEnumerable<bool> results)
+        {
+            IBotApi proxy = Create<IBotApi, ScriptedOutboundBotApi>();
+            ScriptedOutboundBotApi instance = (ScriptedOutboundBotApi)proxy;
+            instance._results = new Queue<bool>(results);
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            // SAFE: DispatchProxy 调用接口方法时总会给出方法元数据。
+            MethodInfo method = targetMethod!;
+            if (method.ReturnType == typeof(ValueTask<SendMessageResult>))
+            {
+                bool ok = _results.Count > 0 && _results.Dequeue();
+                return ValueTask.FromResult(
+                    ok ? SendMessageResult.Ok(1) : SendMessageResult.Fail(ApiStatusCode.ProtocolError, "simulated send failure"));
+            }
+
+            throw new NotSupportedException($"Unexpected call: {method.Name}");
+        }
     }
 
     private static HttpResponseMessage JsonResponse(string json) =>
@@ -681,6 +1234,15 @@ public sealed class GeminiPtcAndMultimodalTests
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
+
+    private static byte[] CreateTinyPng(int seed)
+    {
+        using SkiaSharp.SKBitmap bmp = new(4, 4);
+        bmp.Erase(new SkiaSharp.SKColor((byte)(seed * 17), (byte)(seed * 31), (byte)(seed * 47)));
+        using SkiaSharp.SKImage img = SkiaSharp.SKImage.FromBitmap(bmp);
+        using SkiaSharp.SKData data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
 
     private sealed class StubHttpMessageHandler : HttpMessageHandler
     {

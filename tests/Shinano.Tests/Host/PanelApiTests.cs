@@ -152,6 +152,14 @@ public sealed class PanelApiTests
         HttpResponseMessage script = await client.GetAsync($"/plugin-web/{PLUGIN_B}/index.js", Token);
         Assert.Equal(HttpStatusCode.OK, script.StatusCode);
         Assert.Equal("text/javascript", script.Content.Headers.ContentType?.MediaType);
+        Assert.True(script.Headers.CacheControl?.NoCache);
+        Assert.NotNull(script.Headers.ETag);
+        Assert.NotNull(script.Content.Headers.LastModified);
+
+        using HttpRequestMessage revalidate = new(HttpMethod.Get, $"/plugin-web/{PLUGIN_B}/index.js");
+        revalidate.Headers.IfNoneMatch.Add(script.Headers.ETag);
+        Assert.Equal(HttpStatusCode.NotModified, (await client.SendAsync(revalidate, Token)).StatusCode);
+
         Assert.NotEqual(HttpStatusCode.OK, (await client.GetAsync($"/plugin-web/{PLUGIN_B}/%2E%2E%2Fplugin.json", Token)).StatusCode);
         Assert.Equal("pong-b", await client.GetStringAsync($"/api/plugin-api/{PLUGIN_B}/ping", Token));
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync($"/api/plugin-api/{PLUGIN_B}/ping", Token)).StatusCode);
@@ -397,9 +405,10 @@ public sealed class PanelApiTests
         Assert.Null(await panel.Plugins.Runtime.EnableAsync("gemini", Token));
 
         JsonArray? tools = await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token);
-        JsonObject? historyTool = Assert.Single(tools ?? [])?.AsObject();
+        Assert.NotNull(tools);
+        JsonObject? historyTool = tools.Select(node => node?.AsObject())
+                                       .FirstOrDefault(obj => obj?["name"]?.GetValue<string>() == "gemini_fetch_group_history");
         Assert.NotNull(historyTool);
-        Assert.Equal("gemini_fetch_group_history", historyTool["name"]?.GetValue<string>());
         Assert.Equal("gemini", historyTool["pluginId"]?.GetValue<string>());
         Assert.False(string.IsNullOrWhiteSpace(historyTool["version"]?.GetValue<string>()));
         Assert.True(historyTool["pluginEnabled"]?.GetValue<bool>());
@@ -409,14 +418,30 @@ public sealed class PanelApiTests
         Assert.Equal("gemini", consumer?["pluginId"]?.GetValue<string>());
         Assert.True(consumer?["pluginEnabled"]?.GetValue<bool>());
 
+        // Gemini 内置卡片托管工具通过 DefaultHostEnabled=true 开箱即由宿主默认放行，未开启音色克隆时不上报为消费中。
+        JsonObject? sandboxExecTool = tools.Select(node => node?.AsObject())
+                                           .FirstOrDefault(obj => obj?["name"]?.GetValue<string>() == "gemini_sandbox_exec");
+        Assert.NotNull(sandboxExecTool);
+        Assert.True(sandboxExecTool["hostEnabled"]?.GetValue<bool>());
+        Assert.True(sandboxExecTool["effectiveEnabled"]?.GetValue<bool>());
+        JsonObject? ttsCloneTool = tools.Select(node => node?.AsObject())
+                                        .FirstOrDefault(obj => obj?["name"]?.GetValue<string>() == "gemini_tts_clone");
+        Assert.NotNull(ttsCloneTool);
+        Assert.True(ttsCloneTool["hostEnabled"]?.GetValue<bool>());
+        Assert.Empty(ttsCloneTool["consumers"]?.AsArray() ?? []);
+
         // 宿主层停用后立即生效，并在再次启用后恢复；不存在的工具返回 404。
         Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync("/api/agent-tools/gemini_fetch_group_history/disable", null, Token)).StatusCode);
-        JsonObject? disabled = Assert.Single(await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token) ?? [])?.AsObject();
+        JsonArray? afterDisable = await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token);
+        JsonObject? disabled = afterDisable?.Select(node => node?.AsObject())
+                                           .FirstOrDefault(obj => obj?["name"]?.GetValue<string>() == "gemini_fetch_group_history");
         Assert.False(disabled?["hostEnabled"]?.GetValue<bool>());
         Assert.False(disabled?["effectiveEnabled"]?.GetValue<bool>());
 
         Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync("/api/agent-tools/gemini_fetch_group_history/enable", null, Token)).StatusCode);
-        JsonObject? enabled = Assert.Single(await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token) ?? [])?.AsObject();
+        JsonArray? afterEnable = await client.GetFromJsonAsync<JsonArray>("/api/agent-tools", Token);
+        JsonObject? enabled = afterEnable?.Select(node => node?.AsObject())
+                                         .FirstOrDefault(obj => obj?["name"]?.GetValue<string>() == "gemini_fetch_group_history");
         Assert.True(enabled?["hostEnabled"]?.GetValue<bool>());
         Assert.True(enabled?["effectiveEnabled"]?.GetValue<bool>());
 
